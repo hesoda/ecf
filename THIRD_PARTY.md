@@ -1,5 +1,7 @@
 # Third-Party Components
 
+The repository-level MIT License covers only software authored for this repository. The components listed below remain governed by their own licenses and upstream terms.
+
 ## KaMIS
 
 - Upstream: https://github.com/KarlsruheMIS/KaMIS.git

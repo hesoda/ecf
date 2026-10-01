@@ -37,6 +37,7 @@ The current manuscript is available as [`main-submission.pdf`](main-submission.p
 - `external/KaMIS/`: KaMIS v3.2 as a pinned Git submodule.
 - `result/`: generated experiment outputs. The directory is empty in a fresh checkout.
 - `requirements.txt`: pinned Python dependencies.
+- `LICENSE`: MIT License for software authored for this repository.
 - `THIRD_PARTY.md`: versions and licenses of third-party components.
 - `main-submission.pdf`: the paper manuscript.
 
@@ -395,6 +396,17 @@ The pinned KaMIS revision includes its own KaHIP submodule. Exact versions and l
 - Successful runs are skipped on restart unless `FORCE=1` is set.
 - The reported wall-clock time and peak memory depend on hardware, thread count, solver license, and system load.
 - Cross-machine validation should compare completion status, weighted deletion cost, FD consistency, model dimensions, and qualitative scaling trends rather than expecting identical timing values.
+
+## License
+
+Software authored for this repository is released under the [MIT License](LICENSE).
+
+This license does not relicense the manuscript, third-party datasets, third-party components, or proprietary solver software. In particular:
+
+- `main-submission.pdf` is governed by the copyright and license statement printed in the manuscript;
+- ACS, COMPAS, and IPUMS data remain subject to their respective source terms;
+- KaMIS and its nested KaHIP dependency retain their own licenses, as documented in [`THIRD_PARTY.md`](THIRD_PARTY.md);
+- Gurobi is not distributed by this repository and requires a separately obtained license.
 
 ## Acknowledgments
 
