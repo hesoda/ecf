@@ -1,0 +1,19 @@
+# Python environments and caches
+.venv/
+__pycache__/
+*.py[cod]
+
+# Generated experiment outputs
+result/*
+!result/.gitkeep
+
+# Generated or separately obtained data (not part of the repository)
+data/synthetic/
+data/ipums/
+data/ipums_fd_cell_noise/
+
+# Local logs and editor files
+*.log
+.vscode/
+.idea/
+.DS_Store
