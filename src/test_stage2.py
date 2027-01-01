@@ -18,30 +18,30 @@ def test_module_2():
         'F': [1, 1, 2]
     }
     df = pd.DataFrame(data)
-    t = Table(representative_column=None, df=df)
-    
+    t = Table(df=df)
+
     # 2. 构建 3 个独立的 FD
     fd1 = FD(LHS(['A']), RHS('B'))
     fd2 = FD(LHS(['C']), RHS('D'))
     fd3 = FD(LHS(['E']), RHS('F'))
     delta = FDSet([fd1, fd2, fd3])
-    
+
     # 3. 初始化并运行 Stage 1
     state = CCLPState(t, delta)
     print("--- 初始 Tuple 残余血量 ---")
     for tid, t_obj in state.tuples.items():
          print(f"Tuple {tid}: 残余血量 = {t_obj['weight']}")
-         
+
     state.intra_fd_trim()
     print("\n--- 执行 Stage 1 宏观等价类消团后 ---")
     print("预期：无变化，因为单一 FD 视角下最大 CC 大小仅为 2")
     for tid, t_obj in state.tuples.items():
          print(f"Tuple {tid}: 残余血量 = {t_obj['weight']}")
-         
+
     # 4. 运行 Stage 2
     print("\n--- 执行 Stage 2 微观图论扫尾后 ---")
     cross_fd_trim(state)
-    
+
     # 5. 验证消除结果
     for tid, t_obj in state.tuples.items():
         print(f"Tuple {tid}: 最终残余血量 = {t_obj['weight']:.4f}")

@@ -304,7 +304,6 @@ def main() -> None:
 
     output_dir = args.output_dir
     output_dir.mkdir(parents=True, exist_ok=True)
-    (output_dir / "exp4_rc.txt").write_text("HasChild\nN,Y\n1/2,1/2\n", encoding="ascii")
     for fd_count in FD_COUNT_SWEEP:
         write_fdset(output_dir, fd_count)
 

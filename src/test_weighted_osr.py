@@ -11,8 +11,8 @@ from approx import CCLPState, cc_lp_approx, te_lp_approx
 from exact import (
     exact_by_grb_ilp_equiv_class,
     exact_by_grb_ilp_equiv_class_aggregated,
-    exact_by_grb_ilp_wo_rc,
-    exact_by_grb_ilp_wo_rc_aggregated,
+    exact_pairwise_ilp,
+    exact_pairwise_ilp_aggregated,
 )
 from functional_dependency import FD, FDSet, LHS, RHS
 from table import Table
@@ -26,13 +26,13 @@ def make_instance(weights):
         "B": ["x", "y", "y"],
         "label": [0, 0, 0],
     })
-    table = Table("label", df=df, labels=np.array(["0"]), tuple_weights=weights)
+    table = Table(df=df, tuple_weights=weights)
     delta = FDSet([FD(LHS(["A"]), RHS("B"))])
     return table, delta
 
 
 def only_repair(repairs):
-    return next(iter(repairs.values()))
+    return repairs[0]
 
 
 def test_weight_validation():
@@ -54,12 +54,12 @@ def test_weight_validation():
 def test_weighted_solvers():
     table, delta = make_instance([10, 1, 1])
     exact_repairs = [
-        exact_by_grb_ilp_wo_rc(table, delta, seed=7),
+        exact_pairwise_ilp(table, delta, seed=7),
         exact_by_grb_ilp_equiv_class(table, delta, seed=7),
     ]
     approximate_repairs = [
         only_repair(te_lp_approx(table, delta, seed=7)),
-        only_repair(cc_lp_approx(table, delta, rc=None, seed=7)),
+        only_repair(cc_lp_approx(table, delta, seed=7)),
     ]
     for repair in exact_repairs:
         assert check_fds(repair, delta)
@@ -79,7 +79,7 @@ def test_aggregated_ec_ilp_matches_ec_ilp_on_fd_projection_duplicates():
         "label": [0, 0, 0, 0, 0],
     })
     weights = [5, 4, 3, 2, 7]
-    table = Table("label", df=df, labels=np.array(["0"]), tuple_weights=weights)
+    table = Table(df=df, tuple_weights=weights)
     delta = FDSet([FD(LHS(["A"]), RHS("B"))])
 
     repair = exact_by_grb_ilp_equiv_class(table, delta, seed=7)
@@ -99,11 +99,11 @@ def test_aggregated_pairwise_ilp_matches_pairwise_ilp_on_fd_projection_duplicate
         "label": [0, 0, 0, 0, 0],
     })
     weights = [5, 4, 3, 2, 7]
-    table = Table("label", df=df, labels=np.array(["0"]), tuple_weights=weights)
+    table = Table(df=df, tuple_weights=weights)
     delta = FDSet([FD(LHS(["A"]), RHS("B"))])
 
-    repair = exact_by_grb_ilp_wo_rc(table, delta, seed=7)
-    agg_repair = exact_by_grb_ilp_wo_rc_aggregated(table, delta, seed=7)
+    repair = exact_pairwise_ilp(table, delta, seed=7)
+    agg_repair = exact_pairwise_ilp_aggregated(table, delta, seed=7)
 
     assert check_fds(agg_repair, delta)
     assert abs(table.deletion_cost(repair) - table.deletion_cost(agg_repair)) < 1e-8
@@ -125,11 +125,11 @@ def test_two_phase_certificates():
         "B": ["b0", "b1", "b2", "b3"],
         "label": [0, 0, 0, 0],
     })
-    table = Table("label", df=df, labels=np.array(["0"]), tuple_weights=[10, 8, 6, 4])
+    table = Table(df=df, tuple_weights=[10, 8, 6, 4])
     delta = FDSet([FD(LHS(["A"]), RHS("B"))])
 
     for solver in (
-        lambda: cc_lp_approx(table, delta, rc=None, seed=7, return_certificate=True),
+        lambda: cc_lp_approx(table, delta, seed=7, return_certificate=True),
         lambda: te_lp_approx(table, delta, seed=7, return_certificate=True),
     ):
         repairs, certificate = solver()
@@ -149,7 +149,7 @@ def test_cc_lp_active_ec_membership():
         "C": ["p", "p", "q", "q"],
         "label": [0, 0, 0, 0],
     })
-    table = Table("label", df=df, labels=np.array(["0"]), tuple_weights=[5, 3, 1, 2])
+    table = Table(df=df, tuple_weights=[5, 3, 1, 2])
     delta = FDSet([
         FD(LHS(["A"]), RHS("B")),
         FD(LHS(["B"]), RHS("C")),
@@ -185,7 +185,7 @@ def make_single_cc_state(weights):
         "B": [f"b{i}" for i in range(len(weights))],
         "label": [0] * len(weights),
     })
-    table = Table("label", df=df, labels=np.array(["0"]), tuple_weights=weights)
+    table = Table(df=df, tuple_weights=weights)
     delta = FDSet([FD(LHS(["A"]), RHS("B"))])
     state = CCLPState(table, delta)
     cc_id = state.fd_to_cc_ids[0][0]
@@ -220,7 +220,7 @@ def test_cc_lp_stage1_sequential_deduction():
         "B": ["x", "x", "x"],
         "label": [0, 0, 0],
     })
-    table = Table("label", df=df, labels=np.array(["0"]), tuple_weights=[2, 3, 5])
+    table = Table(df=df, tuple_weights=[2, 3, 5])
     delta = FDSet([FD(LHS(["A"]), RHS("B"))])
     state = CCLPState(table, delta)
     eid = state.ccs[state.fd_to_cc_ids[0][0]]["ec_ids"][0]
@@ -249,7 +249,7 @@ def test_cc_lp_stage1_overlapping_fd_uses_live_tuple_weights():
         "D": ["u", "v", "w"],
         "label": [0, 0, 0],
     })
-    table = Table("label", df=df, labels=np.array(["0"]), tuple_weights=[5, 4, 3])
+    table = Table(df=df, tuple_weights=[5, 4, 3])
     delta = FDSet([
         FD(LHS(["A"]), RHS("B")),
         FD(LHS(["C"]), RHS("D")),
@@ -270,7 +270,7 @@ def test_cc_lp_stage1_final_invariant_live_weights():
         "D": ["p", "q", "r", "s", "p", "q", "r"],
         "label": [0] * 7,
     })
-    table = Table("label", df=df, labels=np.array(["0"]), tuple_weights=[5, 4, 3, 2, 7, 6, 1])
+    table = Table(df=df, tuple_weights=[5, 4, 3, 2, 7, 6, 1])
     delta = FDSet([
         FD(LHS(["A"]), RHS("B")),
         FD(LHS(["C"]), RHS("D")),

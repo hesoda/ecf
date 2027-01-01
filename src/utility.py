@@ -40,6 +40,10 @@ def compute_violated_tuples(t, delta):
 
 def check_fds(t, delta, verbose=False):
     for fd in delta.fds:
+        if not fd.lhs.cols:
+            if t.df[fd.rhs.col].nunique(dropna=False) > 1:
+                return False
+            continue
         rhs_counts = t.df.groupby(fd.lhs.cols, dropna=False)[fd.rhs.col].nunique(dropna=False)
         violated = rhs_counts[rhs_counts > 1]
         if not violated.empty:
@@ -48,11 +52,3 @@ def check_fds(t, delta, verbose=False):
                 print(violated.head())
             return False
     return True
-
-
-def check_rc(t, rc):
-    return rc.qualify(t.color_distribution)
-
-
-def sanity_check(t, delta, rc):
-    return check_fds(t, delta) and check_rc(t, rc)

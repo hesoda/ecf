@@ -12,13 +12,16 @@ The paper studies weighted optimal subset repair (OSR) under functional dependen
 - tuple-level exact and approximation baselines used in the experiments;
 - reproducible data-generation and experiment-running utilities.
 
-The current manuscript is available as [`main-submission.pdf`](main-submission.pdf).
+The original manuscript is available as [`main-submission.pdf`](main-submission.pdf).
 
 ## Project Structure
 
 - `src/`: source code for data loading, FD processing, exact formulations, LP-based approximation, rounding, and baselines.
   - `driver.py`: main command-line entry point.
-  - `exact.py`: pairwise ILP and ECF-based exact formulations.
+  - `exact.py`: ECF, Pairwise-ILP, and Lazy-ILP.
+  - `fd_grouping.py`: stable-sort and hash grouping for ECF comparisons.
+  - `maximal_repair.py`: weight-ordered maximal extension for TrimRound.
+  - `fdcleanser_osr.py`: weighted FDCleanser heuristic for FD-only inputs.
   - `approx.py`: TE-LP, TrimRound, and related LP routines.
   - `table.py`: relation representation and tuple-weight handling.
   - `functional_dependency.py`: FD parsing and data structures.
@@ -111,7 +114,6 @@ python src/driver.py \
   --result_dir <output-directory>/ \
   --relation <relation.csv> \
   --fdset <fdset.txt> \
-  --rc <representative-constraint.txt> \
   --solvers <comma-separated-solver-names> \
   --weight_mode <unit|uniform|zipf_mild|zipf_heavy> \
   --weight_seed 42 \
@@ -120,7 +122,7 @@ python src/driver.py \
 
 ### Example: ACS with a non-chain FD set
 
-The following command repairs the 4,000-row ACS instance with 5% noise. It runs ECF with lossless tuple folding and TrimRound with folding under reproducible uniform integer weights.
+The following command repairs the 4,000-row ACS instance with 5% noise. It runs ECF with lossless tuple folding and TrimRound with folding and maximal extension under reproducible uniform integer weights.
 
 ```bash
 mkdir -p result/example
@@ -130,13 +132,11 @@ python src/driver.py \
   --result_dir result/example/ \
   --relation 4000_0.05_dirty.csv \
   --fdset non_chain_fdset.txt \
-  --rc NATIVITY_rc.txt \
-  --solvers equiv_class_ilp_agg,cc_lp_agg \
+  --solvers equiv_class_ilp_agg,cc_lp_agg_maximal \
   --weight_mode uniform \
   --weight_seed 42 \
   --seed 42 \
-  --strict_sanity \
-  --disable_rc
+  --strict_sanity
 ```
 
 The program prints solver progress and resource diagnostics to the terminal. For each selected solver, it writes a result file under `result/example/`. Important fields include:
@@ -163,21 +163,32 @@ The following names can be passed to `--solvers` or selected through the experim
 | ECF with folding | `equiv_class_ilp_agg` |
 | Pairwise ILP | `ilp_baseline` |
 | Pairwise ILP with folding | `ilp_baseline_agg` |
-| TrimRound without folding | `cc_lp` |
-| TrimRound with folding | `cc_lp_agg` |
+| Lazy-ILP | `lazy_ilp` |
+| Weighted FDCleanser | `fdcleanser_osr` |
+| TrimRound with folding and maximal extension | `cc_lp_agg_maximal` |
+| TrimRound with maximal extension, without folding | `cc_lp_maximal` |
+| TrimRound before maximal extension, with or without folding | `cc_lp_agg`, `cc_lp` |
 | TE-LP | `te_lp` |
 | L2VC | `vc_approx_baseline` |
 | KaMIS | `kamis` |
 | KaMIS with folding | `kamis_agg` |
 
+Lazy-ILP starts with no conflict edges and adds violated pairwise constraints at integer solutions. Weighted FDCleanser greedily repairs one FD at a time. TrimRound's maximal extension reconsiders discarded tuples in descending weight order and adds each tuple that preserves all FDs. The result file reports the deletion cost before and after this step.
+
 The KaMIS names are handled by `script/run_experiments.sh` through `script/kamis_weighted_osr.py`; they are not direct `src/driver.py` solver names.
 
 ## Reproducing the Paper Experiments
 
-The unified runner executes every solver/configuration in a fresh process and records its status in:
+The numbered experiments retain the defaults of the bundled PDF. To run the updated methods on the same input matrix, override the solver list, for example:
+
+```bash
+SOLVERS=equiv_class_ilp_agg,cc_lp_agg_maximal,lazy_ilp,fdcleanser_osr bash script/run_experiments.sh 1
+```
+
+The unified runner executes each configuration in a fresh process and records its status in:
 
 ```text
-result/reproduction/run_status.tsv
+result/reproduction_fd_only/run_status.tsv
 ```
 
 Run a single experiment or the complete matrix with:
@@ -255,7 +266,7 @@ The generated matrix covers:
 - NDV ratios: 0.1, 0.01, and 0.001;
 - per-attribute noise rates: 0.01, 0.05, 0.10, and 0.20.
 
-The generator writes relation CSV files, FD files, an RC file, `manifest.json`, and `experiment_matrix.tsv`. Existing generated relations are not overwritten unless `--force` is supplied.
+The generator writes relation CSV files, FD files, `manifest.json`, and `experiment_matrix.tsv`. Existing generated relations are not overwritten unless `--force` is supplied.
 
 ## Preparing the IPUMS Inputs
 
@@ -300,7 +311,6 @@ Generate the paper workloads with:
 python script/prepare_ipums.py \
   --input data/ipums/usa_00001.csv.gz \
   --fdset data/input_data_acs/non_chain_FD/non_chain_fdset.txt \
-  --rc data/input_data_acs/non_chain_FD/NATIVITY_rc.txt \
   --output-dir data/ipums_fd_cell_noise \
   --sizes 10000 100000 1000000 10000000 \
   --noise-rates 0.05 0.10 \
@@ -311,7 +321,7 @@ The preparation script removes incomplete and duplicate records, cleans pre-exis
 
 ## Input Format
 
-Each run consumes three files: a relation, an FD set, and a representative-constraint (RC) file.
+Each run consumes two files: a relation and an FD set.
 
 ### Relation
 
@@ -337,19 +347,7 @@ RAC2P -> RAC1P
 POBP -> WAOB
 ```
 
-The left-hand side may contain one or more comma-separated columns. A multi-column right-hand side is split into singleton-right-hand-side FDs by the parser.
-
-### Representative Constraint
-
-An RC file contains the representative column, its values, and their lower-bound proportions:
-
-```text
-NATIVITY
-1,2
-4/5,1/5
-```
-
-The paper experiments evaluate weighted subset repair under FDs and invoke the driver with `--disable_rc`. An RC file is still supplied because it is part of the inherited input format. Without `--disable_rc`, the driver loads and reports the corresponding RC check.
+Separate attributes with commas on either side of `->`. The parser splits a multi-column right-hand side into individual FDs for validation. Pass `--merge_rhs` to `src/driver.py` when running ECF or TrimRound to index FDs sharing a determinant together. For example, `A,B -> C` and `B,A -> D` then use the joint RHS `(C,D)` for each `(A,B)` group.
 
 ## Experiment Input Data
 
@@ -357,7 +355,6 @@ The packaged ACS and COMPAS directories each contain `chain_FD/` and `non_chain_
 
 - `<SIZE>_<NOISE>_dirty.csv`: noisy input relation, such as `4000_0.05_dirty.csv`;
 - `chain_fdset.txt` or `non_chain_fdset.txt`: functional dependencies;
-- `<ATTRIBUTE>_rc.txt`: representative-constraint specification.
 
 The runner uses the non-chain ACS and COMPAS workloads in the current paper experiments. The chain workloads are retained for direct use and compatibility with the earlier RS-repair artifact.
 
@@ -369,12 +366,11 @@ Third-party datasets remain subject to their original licenses and terms of use.
 
 1. `table.py` loads the relation and tuple weights into a `Table`.
 2. `functional_dependency.py` parses the FD set.
-3. `representative_constraint.py` parses the RC input.
-4. The driver dispatches exact methods to `exact.py`, LP-based methods to `approx.py`, and the L2VC baseline through `reduction.py` and `vertex_cover_approx.py`.
-5. The selected subset is checked against all FDs, and `--strict_sanity` converts a failed check into an error.
-6. The driver writes objective, repair-size, consistency, fingerprint, and resource information to the result directory.
+3. The driver dispatches exact methods to `exact.py`, LP-based methods to `approx.py`, and the L2VC baseline through `reduction.py` and `vertex_cover_approx.py`.
+4. The selected subset is checked against all FDs, and `--strict_sanity` converts a failed check into an error.
+5. The driver writes objective, repair-size, consistency, fingerprint, and resource information to the result directory.
 
-Lossless tuple folding groups tuples that agree on all FD-relevant attributes and sums their weights. Solver names ending in `_agg` enable this preprocessing and expand retained representatives back to original tuples after solving.
+Lossless tuple folding groups tuples that agree on all FD-relevant attributes and sums their weights. Solver names containing `_agg` enable this preprocessing and expand retained representatives back to original tuples after solving.
 
 ## KaMIS and Other Third-Party Components
 
@@ -411,3 +407,46 @@ This license does not relicense the manuscript, third-party datasets, third-part
 ## Acknowledgments
 
 The ACS and COMPAS input format and part of the original code organization build on the artifact for [The Cost of Representation by Subset Repairs](https://github.com/louisja1/RS-repair). KaMIS is maintained by the KarlsruheMIS project. See [`THIRD_PARTY.md`](THIRD_PARTY.md) for pinned third-party revisions.
+
+
+## FD-only Migration
+
+This revision removes representative constraints, color distributions,
+PostClean, and representation-aware matching/rounding. Data loading now needs
+only a relation and FD set. The paper solver identifiers remain available;
+the removed legacy representation-aware solver identifiers are not supported.
+Unused experimental entry points (`et_te_lp`, relaxation-only, partition, and
+clique/odd-hole variants) are also removed from this paper-focused package.
+Approximation functions return lists of candidate tables, and `load_data`
+returns `(table, fdset)`. Pairwise exact functions are named
+`exact_pairwise_ilp` and `exact_pairwise_ilp_aggregated`.
+
+Folding now uses only FD-participating columns, without an additional
+representative attribute. The reduction-based vertex-cover baseline now uses
+tuple weights in consensus and matching decisions and propagates its fallback
+policy and seed through recursion. These changes can affect model size,
+tie-breaking, running time, and baseline objectives. Fingerprints also change
+because input attributes are no longer encoded as representative-category IDs.
+Use fresh results under `result/reproduction_fd_only/`; this revision does not
+retroactively regenerate the results in the submitted manuscript.
+
+The implementation still contains code inherited/adapted from RS-repair.
+Refactoring does not make it a clean-room implementation or establish permission
+to redistribute upstream code. The repository MIT license applies only to
+rights its authors can grant; upstream authorization remains unresolved.
+See [THIRD_PARTY.md](THIRD_PARTY.md).
+
+### Regression checks
+
+With the dependencies and a valid Gurobi license installed, run from the project root:
+
+```bash
+python src/test_weighted_osr.py
+python src/test_fd_only.py
+bash -n script/run_experiments.sh
+```
+
+The FD-only tests compare five exact configurations against exhaustive subset
+enumeration on eight small instances. They also check joint RHS grouping,
+weighted reductions, folding, maximal extension, LP endpoint tolerances,
+certificate expansion, empty inputs, and the solver entry points.

@@ -7,17 +7,17 @@ class CCLPState:
     def __init__(self, t: Table, delta: FDSet):
         self.t = t
         self.delta = delta
-        
+
         # 三层交叉引用数据结构
         # 1. Tuple 阵列: 记录残余血量与所属的 EC 列表
         self.tuples = {i: {'weight': 1.0, 'ec_refs': []} for i in range(t.nrows())}
-        
+
         # 2. EC 桶: 记录所属 fd_id, 包含的 tuple_ids, 所属的 cc_id, 以及动态缓存的总权重
-        self.ecs = {} 
-        
+        self.ecs = {}
+
         # 3. CC 战场: 记录所属 fd_id, 包含的 ec_ids
-        self.ccs = {} 
-        
+        self.ccs = {}
+
         self._build_indices()
 
     def _build_indices(self):
@@ -53,7 +53,7 @@ class CCLPState:
 
                     tuple_ids = ec_idxs.tolist()
                     # 初始权重计算 (默认为 1.0，如果有 RC 约束可在此调整)
-                    weight = len(tuple_ids) * 1.0 
+                    weight = len(tuple_ids) * 1.0
 
                     self.ecs[ec_id] = {
                         'fd_id': fd_id,
@@ -61,7 +61,7 @@ class CCLPState:
                         'cc_id': cc_id,
                         'weight': weight
                     }
-                    
+
                     self.ccs[cc_id]['ec_ids'].append(ec_id)
 
                     # 建立 Tuple 指向 EC 的网线
@@ -83,7 +83,7 @@ class CCLPState:
                 while self.get_active_ec_count(cc_id) >= 3:
                     cc = self.ccs[cc_id]
                     active_ecs = [eid for eid in cc['ec_ids'] if self.ecs[eid]['weight'] > 1e-9]
-                    
+
                     # 找到总权重最小的等价类 W_min
                     min_ec_id = min(active_ecs, key=lambda eid: self.ecs[eid]['weight'])
                     w_min = self.ecs[min_ec_id]['weight']
@@ -97,7 +97,7 @@ class CCLPState:
                         for tid in ec['tuple_ids']:
                             t_obj = self.tuples[tid]
                             deduction = t_obj['weight'] * ratio
-                            
+
                             if deduction > 1e-9:
                                 t_obj['weight'] -= deduction
                                 # 【关键同步】：更新该 Tuple 所属的其他所有 EC 的缓存权重

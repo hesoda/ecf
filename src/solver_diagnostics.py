@@ -154,7 +154,7 @@ def _diagnostic_callback(model, where):
         pass
 
 
-def optimize_with_diagnostics(model, solver_name, memory_log_interval_sec=30.0):
+def optimize_with_diagnostics(model, solver_name, memory_log_interval_sec=30.0, callback=None):
     if memory_log_interval_sec is not None and memory_log_interval_sec < 0:
         raise ValueError("memory_log_interval_sec must be non-negative")
 
@@ -164,7 +164,14 @@ def optimize_with_diagnostics(model, solver_name, memory_log_interval_sec=30.0):
     sampler.start()
     use_callback = os.environ.get("GUROBI_DIAGNOSTIC_CALLBACK") == "1"
     try:
-        if use_callback:
+        if callback is not None and use_callback:
+            def combined(m, where):
+                callback(m, where)
+                _diagnostic_callback(m, where)
+            model.optimize(combined)
+        elif callback is not None:
+            model.optimize(callback)
+        elif use_callback:
             model.optimize(_diagnostic_callback)
         else:
             model.optimize()

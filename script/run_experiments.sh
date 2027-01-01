@@ -65,7 +65,7 @@ for tool in timeout awk date mkdir; do
     command -v "${tool}" >/dev/null 2>&1 || { echo "Missing command: ${tool}" >&2; exit 2; }
 done
 
-RESULT_ROOT="${RESULT_ROOT:-${ROOT}/result/reproduction}"
+RESULT_ROOT="${RESULT_ROOT:-${ROOT}/result/reproduction_fd_only}"
 STATUS_FILE="${RESULT_ROOT}/run_status.tsv"
 mkdir -p "${RESULT_ROOT}"
 if [[ ! -f "${STATUS_FILE}" ]]; then
@@ -128,8 +128,8 @@ append_status() {
 }
 
 run_one() {
-    local exp="$1" dataset="$2" input_dir="$3" fdset="$4" rc="$5"
-    local relation="$6" weight="$7" solver="$8"
+    local exp="$1" dataset="$2" input_dir="$3" fdset="$4"
+    local relation="$5" weight="$6" solver="$7"
     local tag="${relation%.csv}"
     local result_dir="${RESULT_ROOT}/exp${exp}/${dataset}/${weight}/${solver}/${tag}"
     local log_file="${result_dir}/execution.log"
@@ -151,7 +151,7 @@ run_one() {
         fi
         kamis_args=(
             --input_dir "${input_dir}/" --result_dir "${result_dir}"
-            --relation "${relation}" --fdset "${fdset}" --rc "${rc}"
+            --relation "${relation}" --fdset "${fdset}"
             --weight_mode "${weight}" --weight_seed "${WEIGHT_SEED}"
             --weight_max "${WEIGHT_MAX}" --seed "${SEED}"
             --timeout_sec "${TIMEOUT_SEC}" --mem_limit_gb "${PROCESS_MEM_LIMIT_GB}"
@@ -162,12 +162,12 @@ run_one() {
     else
         driver_args=(
             --input_dir "${input_dir}/" --result_dir "${result_dir}/"
-            --relation "${relation}" --fdset "${fdset}" --rc "${rc}"
+            --relation "${relation}" --fdset "${fdset}"
             --solvers "${solver}" --seed "${SEED}" --weight_mode "${weight}"
             --weight_seed "${WEIGHT_SEED}" --weight_max "${WEIGHT_MAX}"
             --gurobi_mem_limit_gb "${GUROBI_MEM_LIMIT_GB}"
             --memory_log_interval_sec "${MEMORY_LOG_INTERVAL_SEC}"
-            --strict_sanity --disable_rc --preserve_csv_na_tokens
+            --strict_sanity --preserve_csv_na_tokens
         )
         command=("${PYTHON_BIN}" "${ROOT}/src/driver.py" "${driver_args[@]}")
     fi
@@ -198,8 +198,8 @@ run_one() {
 }
 
 run_dataset_matrix() {
-    local exp="$1" dataset="$2" input_dir="$3" fdset="$4" rc="$5" defaults="$6"
-    local weight="${7:-uniform}"
+    local exp="$1" dataset="$2" input_dir="$3" fdset="$4" defaults="$5"
+    local weight="${6:-uniform}"
     local relations=() solvers=()
     mapfile -t relations < <(list_relations "${input_dir}")
     IFS=',' read -r -a solvers <<<"$(solver_list "${defaults}")"
@@ -213,7 +213,7 @@ run_dataset_matrix() {
                     "${RESULT_ROOT}/exp${exp}/${dataset}/${weight}/${solver}/${relation%.csv}" ""
                 continue
             fi
-            run_one "${exp}" "${dataset}" "${input_dir}" "${fdset}" "${rc}" "${relation}" "${weight}" "${solver}" || stopped=1
+            run_one "${exp}" "${dataset}" "${input_dir}" "${fdset}" "${relation}" "${weight}" "${solver}" || stopped=1
         done
     done
 }
@@ -240,25 +240,25 @@ EOF
 run_exp1() {
     local defaults="equiv_class_ilp_agg,cc_lp_agg,te_lp,ilp_baseline,vc_approx_baseline,kamis_agg,kamis"
     if require_or_skip_ipums; then
-        run_dataset_matrix 1 ipums "${ROOT}/data/ipums_fd_cell_noise" acs_pums_fdset.txt acs_pums_rc.txt "${defaults}"
+        run_dataset_matrix 1 ipums "${ROOT}/data/ipums_fd_cell_noise" acs_pums_fdset.txt "${defaults}"
     fi
-    run_dataset_matrix 1 acs "${ROOT}/data/input_data_acs/non_chain_FD" non_chain_fdset.txt NATIVITY_rc.txt "${defaults}"
-    run_dataset_matrix 1 compas "${ROOT}/data/input_data_compas/non_chain_FD" non_chain_fdset.txt SEX_rc.txt "${defaults}"
+    run_dataset_matrix 1 acs "${ROOT}/data/input_data_acs/non_chain_FD" non_chain_fdset.txt "${defaults}"
+    run_dataset_matrix 1 compas "${ROOT}/data/input_data_compas/non_chain_FD" non_chain_fdset.txt "${defaults}"
 }
 
 run_exp2() {
     local defaults="equiv_class_ilp_agg,ilp_baseline,te_lp,cc_lp_agg"
     if require_or_skip_ipums; then
-        run_dataset_matrix 2 ipums "${ROOT}/data/ipums_fd_cell_noise" acs_pums_fdset.txt acs_pums_rc.txt "${defaults}"
+        run_dataset_matrix 2 ipums "${ROOT}/data/ipums_fd_cell_noise" acs_pums_fdset.txt "${defaults}"
     fi
-    run_dataset_matrix 2 acs "${ROOT}/data/input_data_acs/non_chain_FD" non_chain_fdset.txt NATIVITY_rc.txt "${defaults}"
-    run_dataset_matrix 2 compas "${ROOT}/data/input_data_compas/non_chain_FD" non_chain_fdset.txt SEX_rc.txt "${defaults}"
+    run_dataset_matrix 2 acs "${ROOT}/data/input_data_acs/non_chain_FD" non_chain_fdset.txt "${defaults}"
+    run_dataset_matrix 2 compas "${ROOT}/data/input_data_compas/non_chain_FD" non_chain_fdset.txt "${defaults}"
 }
 
 run_exp3() {
     local defaults="equiv_class_ilp,equiv_class_ilp_agg,ilp_baseline,ilp_baseline_agg"
     if require_or_skip_ipums; then
-        run_dataset_matrix 3 ipums "${ROOT}/data/ipums_fd_cell_noise" acs_pums_fdset.txt acs_pums_rc.txt "${defaults}"
+        run_dataset_matrix 3 ipums "${ROOT}/data/ipums_fd_cell_noise" acs_pums_fdset.txt "${defaults}"
     fi
 }
 
@@ -286,7 +286,7 @@ run_exp4() {
         IFS=',' read -r -a solvers <<<"${allowed_solvers}"
         local solver
         for solver in "${solvers[@]}"; do
-            run_one 4 "${config_id}" "${input_dir}" "${fdset}" exp4_rc.txt "${relation}" "${weight}" "${solver}" || true
+            run_one 4 "${config_id}" "${input_dir}" "${fdset}" "${relation}" "${weight}" "${solver}" || true
         done
     done <"${matrix}"
     if [[ "${DRY_RUN}" != 1 ]]; then

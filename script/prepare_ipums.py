@@ -194,14 +194,6 @@ def inject_attribute_noise(
     return dirty
 
 
-def write_fd_and_rc(output_dir: Path, fdset_path: Path, rc_path: Path | None, rc_col: str) -> None:
-    shutil.copyfile(fdset_path, output_dir / "acs_pums_fdset.txt")
-    if rc_path is not None and rc_path.exists():
-        shutil.copyfile(rc_path, output_dir / "acs_pums_rc.txt")
-    else:
-        (output_dir / "acs_pums_rc.txt").write_text(f"{rc_col}\n__dummy__\n0/1\n", encoding="utf-8")
-
-
 def generate(args: argparse.Namespace) -> dict:
     input_csv = Path(args.input)
     fdset_path = Path(args.fdset)
@@ -214,7 +206,7 @@ def generate(args: argparse.Namespace) -> dict:
     logical_cols = fd_columns(fds)
     header = read_header(input_csv)
     column_map = resolve_column_map(header, logical_cols)
-    write_fd_and_rc(output_dir, fdset_path, Path(args.rc) if args.rc else None, args.rc_column)
+    shutil.copyfile(fdset_path, output_dir / "acs_pums_fdset.txt")
 
     clean_df, clean_stats = load_clean_frame(
         input_csv=input_csv,
@@ -292,12 +284,10 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--input", default="data/ipums/usa_00001.csv.gz")
     parser.add_argument("--fdset", default="data/input_data_acs/non_chain_FD/non_chain_fdset.txt")
-    parser.add_argument("--rc", default="data/input_data_acs/non_chain_FD/NATIVITY_rc.txt")
     parser.add_argument("--output-dir", default="data/ipums_fd_cell_noise")
     parser.add_argument("--sizes", nargs="+", type=int, default=DEFAULT_SIZES)
     parser.add_argument("--noise-rates", nargs="+", type=float, default=DEFAULT_NOISE_RATES)
     parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--rc-column", default="NATIVITY")
     parser.add_argument("--keep-fd-conflicts", action="store_true")
     parser.add_argument("--fd-columns-only", action="store_true")
     parser.add_argument("--force", action="store_true")

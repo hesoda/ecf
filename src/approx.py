@@ -14,10 +14,8 @@ from solver_diagnostics import (
 )
 import numpy as np
 from utility import global_random_seed, eps
-from color_distribution import ColorDistribution
 from exact import aggregate_table_by_fd_projection
 import copy
-
 
 
 DEFAULT_MEMORY_LOG_INTERVAL_SEC = 30.0
@@ -106,261 +104,6 @@ def _make_certificate(t, residual_weights, retained_ids):
     )
     certificate.validate()
     return certificate
-
-
-def approx(
-    t,
-    delta,
-    rc,
-    method="GRB_LP_ROUNDING",
-    seed=None,
-    return_certificate=False,
-    gurobi_mem_limit_gb=None,
-    memory_log_interval_sec=DEFAULT_MEMORY_LOG_INTERVAL_SEC,
-    gurobi_dual_simplex=False,
-):
-    if method in [
-        "GRB_LP_ROUNDING",
-        "GRB_LP_GREEDY_ROUNDING",
-        "GRB_LP_NEW_GREEDY_ROUNDING",
-    ]:
-        if return_certificate:
-            raise ValueError(f"Approximation certificate is not supported for {method}")
-        return approx_by_grb_lp_rounding(
-            t,
-            delta,
-            rc,
-            rounding_method=method[4:],
-            seed=seed,
-            gurobi_mem_limit_gb=gurobi_mem_limit_gb,
-            memory_log_interval_sec=memory_log_interval_sec,
-            gurobi_dual_simplex=gurobi_dual_simplex,
-        )
-    elif method == "CC_LP":
-        return cc_lp_approx(
-            t,
-            delta,
-            rc,
-            seed=seed,
-            return_certificate=return_certificate,
-            gurobi_mem_limit_gb=gurobi_mem_limit_gb,
-            memory_log_interval_sec=memory_log_interval_sec,
-            gurobi_dual_simplex=gurobi_dual_simplex,
-        )
-    elif method == "CC_LP_AGG":
-        return cc_lp_approx_aggregated(
-            t,
-            delta,
-            rc,
-            seed=seed,
-            return_certificate=return_certificate,
-            gurobi_mem_limit_gb=gurobi_mem_limit_gb,
-            memory_log_interval_sec=memory_log_interval_sec,
-            gurobi_dual_simplex=gurobi_dual_simplex,
-        )
-    elif method == "TE_LP":
-        return te_lp_approx(
-            t,
-            delta,
-            seed=seed,
-            return_certificate=return_certificate,
-            gurobi_mem_limit_gb=gurobi_mem_limit_gb,
-            memory_log_interval_sec=memory_log_interval_sec,
-            gurobi_dual_simplex=gurobi_dual_simplex,
-        )
-    elif method == "ET_TE_LP":
-        if return_certificate:
-            raise ValueError("Approximation certificate is not supported for ET_TE_LP")
-        return et_te_lp_approx(
-            t,
-            delta,
-            seed=seed,
-            gurobi_mem_limit_gb=gurobi_mem_limit_gb,
-            memory_log_interval_sec=memory_log_interval_sec,
-            gurobi_dual_simplex=gurobi_dual_simplex,
-        )
-
-    raise ValueError("Not Supported Optimizer")
-
-
-def approx_by_grb_lp_rounding(
-    t,
-    delta,
-    rc,
-    rounding_method,
-    seed=None,
-    gurobi_mem_limit_gb=None,
-    memory_log_interval_sec=DEFAULT_MEMORY_LOG_INTERVAL_SEC,
-    gurobi_dual_simplex=False,
-):
-    # initialize the candidate set as a singleton set with the emptyset as a trivial repair
-    map = {t.get_empty_table().color_distribution: t.get_empty_table()}
-
-    solver_name = f"approx_{rounding_method.lower()}"
-    m = _prepare_lp_model(
-        gb.Model(),
-        solver_name,
-        seed=seed,
-        gurobi_mem_limit_gb=gurobi_mem_limit_gb,
-        log_to_console=0,
-        gurobi_dual_simplex=gurobi_dual_simplex,
-    )
-    x = []
-
-    for i in range(t.df.shape[0]):
-        x.append(m.addVar(lb=0.0, ub=1.0, vtype=GRB.CONTINUOUS, name=f"r{i}"))
-
-    added = {}
-    edges = []
-    # construct the constraints for FDs
-    for fd in delta.fds:
-        lhs_grouped = t.df.groupby(fd.lhs.cols)
-        for _, lhs_idxs in lhs_grouped.groups.items():
-            rhs_grouped = t.df.loc[lhs_idxs].groupby(fd.rhs.col)
-            all_idxs = []
-            for _, rhs_idxs in rhs_grouped.groups.items():
-                all_idxs.append(rhs_idxs.tolist())
-            for i in range(len(all_idxs)):
-                for j in range(i + 1, len(all_idxs)):
-                    for ii in all_idxs[i]:
-                        for jj in all_idxs[j]:
-                            if (ii, jj) not in added and (jj, ii) not in added:
-                                m.addConstr(x[ii] + x[jj] <= 1)
-                                added[(ii, jj)] = 1
-                                edges.append([ii, jj])
-
-    # construct the constraints for RC
-    for color in range(t.color_distribution.c):
-        expr = gb.LinExpr()
-        for idx, _ in t.df[t.df[t.representative_column] == color].iterrows():
-            expr += x[idx]
-        expr -= gb.quicksum(x) * rc.constraint[t.labels[color]]
-        m.addLConstr(expr, GRB.GREATER_EQUAL, 0)
-
-    m.setObjective(gb.quicksum(x), GRB.MAXIMIZE)
-    _finalize_lp_model(m, solver_name)
-    _optimize_lp_model(m, solver_name, memory_log_interval_sec)
-
-    idxs = []
-
-    if rounding_method == "LP_ROUNDING":
-        # random rounding (deprecated because it might introduce FD violations during rounding)
-        r = np.random.RandomState(seed=global_random_seed)
-        for v in m.getVars():
-            if v.VarName != "ans" and r.rand() <= v.X:
-                idxs.append(int(v.VarName[1:]))
-    elif rounding_method == "LP_GREEDY_ROUNDING":
-        # greedyrounding
-        n_colors = t.color_distribution.c
-        ii = 0
-        nodes = [[], []]
-        for v in m.getVars():
-            if v.VarName != "ans":
-                if v.X == 1.0:
-                    idxs.append(int(v.VarName[1:]))
-                elif v.X > 0.0 and v.X < 1.0:
-                    nodes[ii].append([int(v.VarName[1:]), v.X])
-
-        adj = _compute_adj(edges)
-        while len(nodes[ii]) > 0:
-            id_to_pos = {}
-            for i in range(len(nodes[ii])):
-                id_to_pos[nodes[ii][i][0]] = i
-
-            pick = None
-            for i in range(len(nodes[ii])):
-                if pick is None or len(adj[nodes[ii][i][0]]) < len(adj[pick]):
-                    pick = nodes[ii][i][0]
-
-            nodes[ii][id_to_pos[pick]][1] = 1.0
-            for nxt in adj[pick]:
-                if nxt in id_to_pos:
-                    nodes[ii][id_to_pos[nxt]][1] = 0.0
-
-            nodes[1 - ii].clear()
-
-            for i in range(len(nodes[ii])):
-                if nodes[ii][i][1] < 1.0 and nodes[ii][i][1] > 0.0:
-                    nodes[1 - ii].append(copy.deepcopy(nodes[ii][i]))
-                elif nodes[ii][i][1] == 1.0:
-                    idxs.append(nodes[ii][i][0])
-            ii = 1 - ii
-    elif rounding_method == "LP_NEW_GREEDY_ROUNDING":
-        # repr rounding
-        n_colors = t.color_distribution.c
-        ii = 0
-        nodes = [[], []]
-        for v in m.getVars():
-            if v.VarName != "ans":
-                if v.X == 1.0:
-                    idxs.append(int(v.VarName[1:]))
-                elif v.X > 0.0 and v.X < 1.0:
-                    nodes[ii].append([int(v.VarName[1:]), v.X])
-
-        strata_to_cnt = {}
-        for color in range(t.color_distribution.c):
-            strata_to_cnt[color] = 0
-
-        adj = _compute_adj(edges)
-        while len(nodes[ii]) > 0:
-            id_to_pos = {}
-            for i in range(len(nodes[ii])):
-                id_to_pos[nodes[ii][i][0]] = i
-
-            pick = None
-            pick_color = None
-            for i in range(len(nodes[ii])):
-                x = nodes[ii][i][0]
-                x_color = t.df.loc[x, t.representative_column].item()
-                if pick is None:
-                    pick = x
-                    pick_color = x_color
-                else:
-                    x_color_constraint = rc.constraint[rc.labels[x_color]]
-                    pick_color_constraint = rc.constraint[rc.labels[pick_color]]
-                    x_ratio = strata_to_cnt[x_color] / x_color_constraint
-                    pick_ratio = strata_to_cnt[pick_color] / pick_color_constraint
-                    if (x_ratio, x_color_constraint, len(adj[x])) < (
-                        pick_ratio,
-                        pick_color_constraint,
-                        len(adj[pick]),
-                    ):
-                        pick = x
-                        pick_color = x_color
-
-            assert pick is not None
-            strata_to_cnt[pick_color] += 1
-
-            nodes[ii][id_to_pos[pick]][1] = 1.0
-            for nxt in adj[pick]:
-                if nxt in id_to_pos:
-                    nodes[ii][id_to_pos[nxt]][1] = 0.0
-
-            nodes[1 - ii].clear()
-
-            for i in range(len(nodes[ii])):
-                if nodes[ii][i][1] < 1.0 and nodes[ii][i][1] > 0.0:
-                    nodes[1 - ii].append(copy.deepcopy(nodes[ii][i]))
-                elif nodes[ii][i][1] == 1.0:
-                    idxs.append(nodes[ii][i][0])
-            ii = 1 - ii
-
-    # get the S-repair according to the value of each variable
-    t0 = Table(t.representative_column, t.df.iloc[idxs], t.labels)
-    map[t0.color_distribution] = t0
-    return map
-
-
-def _compute_adj(edges):
-    adj = {}
-    for id in range(len(edges)):
-        if edges[id][0] not in adj:
-            adj[edges[id][0]] = []
-        if edges[id][1] not in adj:
-            adj[edges[id][1]] = []
-        adj[edges[id][0]].append(edges[id][1])
-        adj[edges[id][1]].append(edges[id][0])
-    return adj
 
 
 # ==========================================
@@ -597,122 +340,12 @@ def te_lp_approx(
     )
     if not keep_idxs:
         empty_t = t.get_empty_table()
-        repairs = {empty_t.color_distribution: empty_t}
+        repairs = [empty_t]
         return (repairs, _make_certificate(t, residual_weight, keep_idxs)) if return_certificate else repairs
 
     t0 = t.get_subtable_by_positions(keep_idxs)
-    repairs = {t0.color_distribution: t0}
+    repairs = [t0]
     return (repairs, _make_certificate(t, residual_weight, keep_idxs)) if return_certificate else repairs
-
-
-def _eliminate_quasi_turan_clusters(t, delta, active_tids, orig_weights, h):
-    sub_df = t.df.loc[active_tids]
-    candidates = []
-
-    for fd in delta.fds:
-        if len(fd.lhs.cols) == 0:
-            lhs_groups = {("dummy_lhs",): sub_df.index.tolist()}
-        else:
-            lhs_groups = sub_df.groupby(fd.lhs.cols).groups
-
-        for lhs_val, lhs_idxs in lhs_groups.items():
-            rhs_grouped = sub_df.loc[lhs_idxs].groupby(fd.rhs.col)
-            if not rhs_grouped.groups:
-                continue
-
-            total_w = sum(orig_weights[tid] for tid in lhs_idxs)
-            max_bucket = 0.0
-            for _, rhs_idxs in rhs_grouped.groups.items():
-                bucket_w = sum(orig_weights[tid] for tid in rhs_idxs)
-                if bucket_w > max_bucket:
-                    max_bucket = bucket_w
-
-            if total_w >= (h + 1) * max_bucket:
-                candidates.append(
-                    {
-                        "tuple_ids": set(lhs_idxs),
-                        "total_weight": total_w,
-                        "lhs_key": lhs_val,
-                    }
-                )
-
-    candidates.sort(
-        key=lambda c: (-c["total_weight"], len(c["tuple_ids"]), str(c["lhs_key"]))
-    )
-
-    eliminated = set()
-    for c in candidates:
-        if c["tuple_ids"].isdisjoint(eliminated):
-            eliminated.update(c["tuple_ids"])
-
-    return set(active_tids) - eliminated
-
-
-def et_te_lp_approx(
-    t,
-    delta,
-    seed=None,
-    h_values=None,
-    gurobi_mem_limit_gb=None,
-    memory_log_interval_sec=DEFAULT_MEMORY_LOG_INTERVAL_SEC,
-    gurobi_dual_simplex=False,
-):
-    all_tids = list(range(t.nrows()))
-    if not all_tids:
-        empty_t = t.get_empty_table()
-        return {empty_t.color_distribution: empty_t}
-
-    orig_weights = {tid: 1.0 for tid in all_tids}
-
-    if h_values is None:
-        h_values = range(2, len(all_tids))
-        if len(all_tids) < 3:
-            h_values = []
-
-    if not h_values:
-        return te_lp_approx(
-            t,
-            delta,
-            seed=seed,
-            gurobi_mem_limit_gb=gurobi_mem_limit_gb,
-            memory_log_interval_sec=memory_log_interval_sec,
-            gurobi_dual_simplex=gurobi_dual_simplex,
-        )
-
-    best_keep = []
-    best_cost = float("inf")
-
-    for h in h_values:
-        active_set = _eliminate_quasi_turan_clusters(
-            t, delta, all_tids, orig_weights, h
-        )
-        keep_idxs = _te_lp_keep_ids(
-            t,
-            delta,
-            seed=seed,
-            active_tids=sorted(active_set),
-            orig_weights=orig_weights,
-            gurobi_mem_limit_gb=gurobi_mem_limit_gb,
-            memory_log_interval_sec=memory_log_interval_sec,
-            gurobi_dual_simplex=gurobi_dual_simplex,
-        )
-        keep_set = set(keep_idxs)
-        cost = sum(orig_weights[tid] for tid in all_tids if tid not in keep_set)
-
-        if cost < best_cost:
-            best_cost = cost
-            best_keep = keep_idxs
-
-    if not best_keep:
-        empty_t = t.get_empty_table()
-        return {empty_t.color_distribution: empty_t}
-
-    t0 = Table(
-        t.representative_column,
-        t.df.iloc[sorted(best_keep)].reset_index(drop=True),
-        t.labels,
-    )
-    return {t0.color_distribution: t0}
 
 
 # ==========================================
@@ -723,14 +356,17 @@ CC_LP_EPS = 1e-9
 
 
 class CCLPState:
-    def __init__(self, t: Table, delta):
+    def __init__(self, t: Table, delta, *, merge_rhs=False):
         self.t = t
         self.delta = delta
+        self.keys = list(delta.grouping_keys(merge_rhs=merge_rhs))
+        if merge_rhs:
+            print(f"TR_FD_UNION scalar={delta.n} grouped={len(self.keys)} keys={self.keys}", flush=True)
         # Residual tuple mass used by CC-LP trimming and by the residual LP.
         self.tuples = {i: {'weight': float(t.tuple_weights[i]), 'ec_refs': []} for i in range(t.nrows())}
         self.ecs = {}
         self.ccs = {}
-        self.fd_to_cc_ids = {fd_id: [] for fd_id in range(len(delta.fds))}
+        self.fd_to_cc_ids = {fd_id: [] for fd_id in range(len(self.keys))}
         self._build_indices()
 
     def _build_indices(self):
@@ -739,14 +375,14 @@ class CCLPState:
         cc_counter = 0
         df = self.t.df
 
-        for fd_id, fd in enumerate(self.delta.fds):
-            lhs_cols = fd.lhs.cols
-            rhs_col = fd.rhs.col
+        for fd_id, (lhs, rhs) in enumerate(self.keys):
+            lhs_cols = list(lhs)
+            rhs_col = rhs[0] if len(rhs) == 1 else list(rhs)
 
             if len(lhs_cols) == 0:
                 groups = {("dummy_lhs",): df.index.tolist()}
             else:
-                grouped = df.groupby(lhs_cols)
+                grouped = df.groupby(lhs_cols, dropna=False)
                 groups = grouped.groups
 
             for lhs_val, idxs in groups.items():
@@ -756,7 +392,7 @@ class CCLPState:
                 self.fd_to_cc_ids[fd_id].append(cc_id)
 
                 sub_df = df.loc[idxs]
-                rhs_grouped = sub_df.groupby(rhs_col)
+                rhs_grouped = sub_df.groupby(rhs_col, dropna=False)
 
                 for rhs_val, ec_idxs in rhs_grouped.groups.items():
                     ec_id = ec_counter
@@ -915,59 +551,67 @@ class CCLPState:
                     f"has {active_count} active ECs, remaining={remaining}"
                 )
 
+def _normalize_cc_lp_endpoint(value, tolerance=1e-6):
+    """Snap only numerical endpoint noise; preserve genuine fractional values."""
+    if not 0 < tolerance < 0.5:
+        raise ValueError("Endpoint tolerance must lie in (0, 0.5)")
+    if not math.isfinite(value) or value < -tolerance or value > 1 + tolerance:
+        raise ValueError(f"LP value outside numerical [0,1] bounds: {value}")
+    if value <= tolerance:
+        return 0.0
+    if value >= 1 - tolerance:
+        return 1.0
+    return value
+
+
+def _find_indexed_sigma_partition(state, residual_tids):
+    # One EC reference per tuple per determinant, in index construction order.
+    # After trimming, every CC has at most two surviving ECs.
+    partitions = [set(residual_tids)]
+    for fd_id in state.fd_to_cc_ids:
+        split = []
+        for part in partitions:
+            first = {}
+            left, right = set(), set()
+            for tid in part:
+                eid = state.tuples[tid]['ec_refs'][fd_id]
+                cid = state.ecs[eid]['cc_id']
+                (left if first.setdefault(cid, eid) == eid else right).add(tid)
+            split.extend(group for group in (left, right) if group)
+        partitions = split
+    return partitions
+
+
 def cc_lp_approx(
     t,
     delta,
-    rc,
     seed=None,
     return_certificate=False,
     gurobi_mem_limit_gb=None,
     memory_log_interval_sec=DEFAULT_MEMORY_LOG_INTERVAL_SEC,
     gurobi_dual_simplex=False,
+    merge_rhs=False,
 ):
     """
     主控函数: bulk trim、LP 建模、Sigma-Partition 划分与舍入逻辑
     """
     # 1. 执行 CC 内 bulk water-filling 清洗
-    state = CCLPState(t, delta)
+    state = CCLPState(t, delta, merge_rhs=merge_rhs)
     state.intra_fd_bulk_trim()  # Stage 1: bulk water-filling trim
-    
+
     # 2. 提取残余实例 I' (仅保留残余权重 > 0 的元组)
     residual_tids = [tid for tid, obj in state.tuples.items() if obj['weight'] > 0.0]
     if not residual_tids:
         # 如果全部死光了（极端冲突），返回空表
         empty_t = t.get_empty_table()
-        repairs = {empty_t.color_distribution: empty_t}
+        repairs = [empty_t]
         if return_certificate:
             residual_weights = {tid: obj["weight"] for tid, obj in state.tuples.items()}
             return repairs, _make_certificate(t, residual_weights, set())
         return repairs
 
     # 3. Algorithm 4: FindPartition (获取大小受限的 Sigma-Partition)
-    partitions = [set(residual_tids)]
-    for fd in delta.fds:
-        new_partitions = []
-        for K in partitions:
-            if not K: continue
-            K1, K2 = set(), set()
-            lhs_to_rhs = {}
-            for tid in K:
-                row = t.df.iloc[tid]
-                # 提取 LHS 和 RHS 的值
-                lhs_val = tuple(row[col] for col in fd.lhs.cols)
-                rhs_val = row[fd.rhs.col]
-                
-                # 贪心分组：如果加入 K1 不违背当前 fd，则放入 K1，否则放入 K2
-                if lhs_val not in lhs_to_rhs:
-                    lhs_to_rhs[lhs_val] = rhs_val
-                    K1.add(tid)
-                elif lhs_to_rhs[lhs_val] == rhs_val:
-                    K1.add(tid)
-                else:
-                    K2.add(tid)
-            if K1: new_partitions.append(K1)
-            if K2: new_partitions.append(K2)
-        partitions = new_partitions
+    partitions = _find_indexed_sigma_partition(state, residual_tids)
 
     # 4. 构建 MINIMIZE 视角的 半整数规划 (MHIP) - 等价类降维版
     solver_name = "weighted_cc_lp"
@@ -990,8 +634,8 @@ def cc_lp_approx(
         x[tid] = m.addVar(lb=0.0, ub=1.0, vtype=GRB.CONTINUOUS, name=f"x{tid}")
 
     # 4.2 定义等价类变量 Y，并构建 O(N) 降维约束
-    for fd_id, fd in enumerate(delta.fds):
-        for cc_id in state.fd_to_cc_ids[fd_id]:
+    for cc_ids in state.fd_to_cc_ids.values():
+        for cc_id in cc_ids:
             cc = state.ccs[cc_id]
             # 找出该 CC 中还有存活元组的 EC
             active_ec_ids = []
@@ -999,7 +643,7 @@ def cc_lp_approx(
                 alive_tuples = active_tuples_by_ec[eid]
                 if alive_tuples:
                     active_ec_ids.append((eid, alive_tuples))
-            
+
             # Bulk trim 保证每个 CC 最多保留两个 active EC。
             if len(active_ec_ids) > 2:
                 raise RuntimeError(
@@ -1009,20 +653,20 @@ def cc_lp_approx(
             if len(active_ec_ids) == 2:
                 eid_u, tuples_u = active_ec_ids[0]
                 eid_v, tuples_v = active_ec_ids[1]
-                
+
                 # 为这两个 EC 注册 Y 变量 (如果还没注册的话)
                 if eid_u not in y:
                     y[eid_u] = m.addVar(lb=0.0, ub=1.0, vtype=GRB.CONTINUOUS, name=f"y{eid_u}")
                     # 层次连结约束 1: y_u <= x_i
                     for tid in tuples_u:
                         m.addConstr(y[eid_u] <= x[tid])
-                        
+
                 if eid_v not in y:
                     y[eid_v] = m.addVar(lb=0.0, ub=1.0, vtype=GRB.CONTINUOUS, name=f"y{eid_v}")
                     # 层次连结约束 2: y_v <= x_j
                     for tid in tuples_v:
                         m.addConstr(y[eid_v] <= x[tid])
-                
+
                 # 核心降维团约束：替代原本 N*M 条的 x_i + x_j >= 1
                 m.addConstr(y[eid_u] + y[eid_v] >= 1)
 
@@ -1038,40 +682,39 @@ def cc_lp_approx(
     _optimize_lp_model(m, solver_name, memory_log_interval_sec)
 
     # 5. Algorithm 1: 基于 Sigma-Partition 的舍入策略 (Rounding)
-    x_vals = {tid: x[tid].X for tid in residual_tids}
-    
-    # 寻找包含最多 1/2 权重分数解的 Partition K*
+    endpoint_tolerance = m.Params.FeasibilityTol
+    x_vals = {tid: _normalize_cc_lp_endpoint(x[tid].X, endpoint_tolerance)
+              for tid in residual_tids}
+
+    # Choose the partition with the largest residual mass on fractional tuples.
     best_K = None
-    max_half_weight = -1.0
+    max_fractional_weight = -1.0
     for K in partitions:
-        # 只统计 x_i = 1/2 的元组权重
-        # current_weight = sum(state.tuples[tid]['weight'] for tid in K if 0.49 < x_vals[tid] < 0.51)
         current_weight = sum(state.tuples[tid]['weight'] for tid in K if 0 < x_vals[tid] < 1.0)
-        if current_weight > max_half_weight:
-            max_half_weight = current_weight
+        if current_weight > max_fractional_weight:
+            max_fractional_weight = current_weight
             best_K = K
-            
+
     if best_K is None:
         best_K = set()
 
-    # 实施舍入: 
+    # 实施舍入:
     # x_i == 0 意味着绝对安全，保留该元组。
     # x_i 为分数且属于 K*，被舍入为 0，保留该元组。
     # 其他均被舍入为 1 (删除)。
     keep_idxs = []
     for tid in residual_tids:
         val = x_vals[tid]
-        if val <= 0.01:
+        if val == 0.0:
             keep_idxs.append(tid)
-        # elif 0.49 < val < 0.51 and tid in best_K:
         elif 0 < val < 1.0 and tid in best_K:
             keep_idxs.append(tid)
 
     # 6. 生成子集修复结果
     t0 = t.get_subtable_by_positions(keep_idxs)
-    
-    # 返回要求的数据格式映射
-    res_map = {t0.color_distribution: t0}
+
+    # Return candidate repairs without representation metadata.
+    res_map = [t0]
     if return_certificate:
         residual_weights = {tid: obj["weight"] for tid, obj in state.tuples.items()}
         return res_map, _make_certificate(t, residual_weights, keep_idxs)
@@ -1104,18 +747,18 @@ def _expand_aggregated_cc_lp_certificate(t, agg_t, original_positions, agg_certi
 def cc_lp_approx_aggregated(
     t,
     delta,
-    rc,
     seed=None,
     return_certificate=False,
     gurobi_mem_limit_gb=None,
     memory_log_interval_sec=DEFAULT_MEMORY_LOG_INTERVAL_SEC,
     gurobi_dual_simplex=False,
+    merge_rhs=False,
 ):
     agg_t, original_positions, agg_id_col = aggregate_table_by_fd_projection(t, delta)
     agg_result = cc_lp_approx(
         agg_t,
         delta,
-        rc,
+        merge_rhs=merge_rhs,
         seed=seed,
         return_certificate=return_certificate,
         gurobi_mem_limit_gb=gurobi_mem_limit_gb,
@@ -1128,8 +771,8 @@ def cc_lp_approx_aggregated(
         agg_repairs = agg_result
         agg_certificate = None
 
-    expanded_repairs = {}
-    for _, agg_repair in agg_repairs.items():
+    expanded_repairs = []
+    for agg_repair in agg_repairs:
         retained_agg_ids = agg_repair.df[agg_id_col].astype(int).to_numpy()
         if len(retained_agg_ids) == 0:
             retained_positions = np.asarray([], dtype=int)
@@ -1139,7 +782,7 @@ def cc_lp_approx_aggregated(
             )
         retained_positions = np.sort(retained_positions)
         repair = t.get_subtable_by_positions(retained_positions)
-        expanded_repairs[repair.color_distribution] = repair
+        expanded_repairs.append(repair)
         print(
             "AGGREGATION_EXPANSION "
             f"solver=cc_lp_agg retained_aggregated_rows={len(retained_agg_ids)} "

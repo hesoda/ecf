@@ -23,7 +23,7 @@ if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
 from driver import load_data  # noqa: E402
-from table import Table  # noqa: E402
+from exact import aggregate_table_by_fd_projection  # noqa: E402
 from utility import check_fds  # noqa: E402
 
 
@@ -232,39 +232,6 @@ def choose_reduction_style(style: str, n: int, m: int, threshold: float) -> str:
     return "dense" if density >= threshold else "normal"
 
 
-def aggregate_table_by_fd_projection(table, fdset):
-    """Aggregate tuples exactly as the EC-ILP-agg FD-projection preprocessing does."""
-    fd_cols = set(fdset.get_all_cols())
-    group_cols = [col for col in table.df.columns if col in fd_cols]
-    if table.representative_column and table.representative_column not in group_cols:
-        group_cols.append(table.representative_column)
-    if not group_cols:
-        raise ValueError("Cannot aggregate without FD-relevant columns")
-
-    agg_id_col = "__agg_id"
-    while agg_id_col in table.df.columns:
-        agg_id_col = "_" + agg_id_col
-
-    grouped = table.df.groupby(group_cols, sort=False, dropna=False).indices
-    original_positions = [np.asarray(pos, dtype=int) for pos in grouped.values()]
-    first_positions = [int(pos[0]) for pos in original_positions]
-    agg_df = table.df.iloc[first_positions][group_cols].reset_index(drop=True).copy()
-    agg_df[agg_id_col] = np.arange(len(agg_df), dtype=int)
-    agg_weights = np.asarray([float(table.tuple_weights[pos].sum()) for pos in original_positions], dtype=float)
-    agg_table = Table(table.representative_column, agg_df, table.labels, tuple_weights=agg_weights)
-    print(
-        "AGGREGATION_SUMMARY "
-        f"mode=fd_projection original_rows={table.nrows()} "
-        f"aggregated_rows={agg_table.nrows()} "
-        f"compression={table.nrows() / max(agg_table.nrows(), 1):.6f} "
-        f"group_cols={','.join(group_cols)} "
-        f"total_weight={table.total_weight():.6f} "
-        f"aggregated_total_weight={agg_table.total_weight():.6f}",
-        flush=True,
-    )
-    return agg_table, original_positions, agg_id_col
-
-
 def write_ids(path: Path, ids: list[int]) -> None:
     with path.open("w", encoding="ascii") as fout:
         for idx in ids:
@@ -288,7 +255,6 @@ def main() -> int:
     parser.add_argument("--result_dir", required=True)
     parser.add_argument("--relation", required=True)
     parser.add_argument("--fdset", required=True)
-    parser.add_argument("--rc", required=True)
     parser.add_argument("--weight_column", default=None)
     parser.add_argument("--weight_mode", choices=["unit", "uniform", "zipf", "zipf_mild", "zipf_heavy"], default="unit")
     parser.add_argument("--weight_seed", type=int, default=42)
@@ -327,15 +293,13 @@ def main() -> int:
         return max(0.0, deadline - perf_counter())
 
     build_start = perf_counter()
-    original_table, fdset, _ = load_data(
+    original_table, fdset = load_data(
         str(Path(args.input_dir) / args.relation),
         str(Path(args.input_dir) / args.fdset),
-        str(Path(args.input_dir) / args.rc),
         weight_column=args.weight_column,
         weight_mode=args.weight_mode,
         weight_seed=args.weight_seed,
         weight_max=args.weight_max,
-        disable_rc=True,
         preserve_csv_na_tokens=args.preserve_csv_na_tokens,
     )
     original_n = original_table.nrows()
@@ -421,7 +385,7 @@ def main() -> int:
             else:
                 mwis_ids = graph_mwis_ids
                 delete_ids = graph_delete_ids
-                kept = Table(table.representative_column, table.df.iloc[mwis_ids], table.labels, tuple_weights=table.tuple_weights[mwis_ids])
+                kept = table.get_subtable_by_positions(mwis_ids)
             fd_consistent = check_fds(kept, fdset)
             if not fd_consistent:
                 raise AssertionError("KaMIS MWIS is not FD-consistent when mapped back to tuples")

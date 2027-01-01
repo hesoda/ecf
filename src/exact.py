@@ -1,9 +1,8 @@
 import os
+import time
 
 import gurobipy as gb
-import networkx as nx
 import numpy as np
-import pandas as pd
 from gurobipy import GRB
 
 from solver_diagnostics import (
@@ -17,7 +16,9 @@ from table import Table
 
 DEFAULT_MEMORY_LOG_INTERVAL_SEC = 30.0
 DEFAULT_THREADS = int(os.environ.get("GUROBI_THREADS", "30"))
-DEFAULT_TIME_LIMIT_SEC = 36000
+# The experiment runner enforces the whole-process wall-clock budget.
+# Do not silently impose a shorter optimization-only deadline.
+DEFAULT_TIME_LIMIT_SEC = float(os.environ.get("GUROBI_TIME_LIMIT_SEC", "inf"))
 DEFAULT_MIP_GAP = float(os.environ.get("GUROBI_MIP_GAP", "0"))
 
 
@@ -31,8 +32,6 @@ def aggregate_table_by_fd_projection(t, delta):
     """
     fd_cols = set(delta.get_all_cols())
     group_cols = [col for col in t.df.columns if col in fd_cols]
-    if t.representative_column and t.representative_column not in group_cols:
-        group_cols.append(t.representative_column)
     if not group_cols:
         raise ValueError("Cannot aggregate without FD-relevant columns")
 
@@ -50,9 +49,7 @@ def aggregate_table_by_fd_projection(t, delta):
         dtype=float,
     )
     agg_t = Table(
-        t.representative_column,
-        agg_df,
-        t.labels,
+        df=agg_df,
         tuple_weights=agg_weights,
     )
     print(
@@ -109,98 +106,29 @@ def _optimize_and_require(model, solver_name, memory_log_interval_sec):
     require_optimal(model, solver_name)
 
 
-def exact(
-    t,
-    delta,
-    rc,
-    method="GRB_ILP",
-    seed=None,
-    gurobi_mem_limit_gb=None,
-    memory_log_interval_sec=DEFAULT_MEMORY_LOG_INTERVAL_SEC,
-    gurobi_dual_simplex=False,
-):
-    if method == "GRB_ILP":
-        return exact_by_grb_ilp(
-            t,
-            delta,
-            rc,
-            seed=seed,
-            gurobi_mem_limit_gb=gurobi_mem_limit_gb,
-            memory_log_interval_sec=memory_log_interval_sec,
-            gurobi_dual_simplex=gurobi_dual_simplex,
-        )
-    raise ValueError("Not Supported Optimizer")
+def key_rows(table, delta):
+    return [list(table.df[list(fd.lhs.cols) + [fd.rhs.col]].itertuples(index=False, name=None))
+            for fd in delta.fds]
 
 
-# globalilp
-# input: a Table t, a FDSet delta
-# output: a mapping ColorDistribution -> (Sub-)Table (without conflicts)
-def exact_by_grb_ilp(
-    t,
-    delta,
-    rc,
-    seed=None,
-    gurobi_mem_limit_gb=None,
-    memory_log_interval_sec=DEFAULT_MEMORY_LOG_INTERVAL_SEC,
-    gurobi_dual_simplex=False,
-):
-    map_res = {t.get_empty_table().color_distribution: t.get_empty_table()}
+def violated_edges(keys, retained):
+    """A sufficient violated-edge subset; O(|F| n), not all violated pairs.
 
-    solver_name = "global_ilp"
-    m = _prepare_model(
-        gb.Model(),
-        solver_name,
-        seed=seed,
-        gurobi_mem_limit_gb=gurobi_mem_limit_gb,
-        log_to_console=0,
-        gurobi_dual_simplex=gurobi_dual_simplex,
-        model_family="mip",
-    )
-    log_memory_snapshot("model_created", solver_name, model=m)
-    n_rows = t.df.shape[0]
-
-    x = [m.addVar(vtype=GRB.BINARY, name=f"r{i}") for i in range(n_rows)]
-
-    added = {}
-    for fd in delta.fds:
-        lhs_grouped = t.df.groupby(fd.lhs.cols)
-        for _, lhs_idxs in lhs_grouped.groups.items():
-            rhs_grouped = t.df.loc[lhs_idxs].groupby(fd.rhs.col)
-            all_idxs = []
-            for _, rhs_idxs in rhs_grouped.groups.items():
-                all_idxs.append(rhs_idxs.tolist())
-            for i in range(len(all_idxs)):
-                for j in range(i + 1, len(all_idxs)):
-                    for ii in all_idxs[i]:
-                        for jj in all_idxs[j]:
-                            edge = (min(ii, jj), max(ii, jj))
-                            if edge not in added:
-                                m.addConstr(x[edge[0]] + x[edge[1]] >= 1)
-                                added[edge] = 1
-
-    total_deleted = gb.quicksum(x)
-    total_kept = n_rows - total_deleted
-    for color in range(t.color_distribution.c):
-        color_idxs = t.df[t.df[t.representative_column] == color].index
-        color_deleted = gb.quicksum(x[idx] for idx in color_idxs)
-        color_kept = len(color_idxs) - color_deleted
-        rc_val = rc.constraint[t.labels[color]]
-        m.addConstr(color_kept >= rc_val * total_kept, name=f"rc_{color}")
-
-    m.setObjective(total_deleted, GRB.MINIMIZE)
-    _finalize_model_build(m, solver_name)
-    _optimize_and_require(m, solver_name, memory_log_interval_sec)
-
-    idxs = [i for i, v in enumerate(x) if v.X < 0.5]
-    t0 = Table(t.representative_column, t.df.iloc[idxs], t.labels)
-    map_res[t0.color_distribution] = t0
-    return map_res
+    Always recheck candidates, including previously submitted lazy rows.
+    A remembered edge must NOT suppress rejection of a new violating solution.
+    """
+    for rows in keys:
+        first = {}
+        for i in retained:
+            row = rows[i]
+            lhs, rhs = row[:-1], row[-1]
+            if lhs not in first:
+                first[lhs] = (rhs, i)
+            elif first[lhs][0] != rhs:
+                yield first[lhs][1], i
 
 
-# relax-ilp-baseline
-# input: a Table t, a FDSet delta
-# output: (Sub-)Table (without conflicts) together with the LP relaxation objective value Z_LP and the x_i values for all tuples
-def relax_lp_baseline(
+def exact_lazy_ilp(
     t,
     delta,
     seed=None,
@@ -208,199 +136,37 @@ def relax_lp_baseline(
     memory_log_interval_sec=DEFAULT_MEMORY_LOG_INTERVAL_SEC,
     gurobi_dual_simplex=False,
 ):
-    solver_name = "lp_pairwise"
-    m = _prepare_model(
-        gb.Model(),
-        solver_name,
-        seed=seed,
-        gurobi_mem_limit_gb=gurobi_mem_limit_gb,
-        log_to_console=0,
-        gurobi_dual_simplex=gurobi_dual_simplex,
-        model_family="lp",
-    )
-    log_memory_snapshot("model_created", solver_name, model=m)
-    m.setParam("Presolve", 0)
+    """Separate violated FD pairs on integer candidates, starting with no edges."""
+    solver_name = "weighted_lazy_ilp"
+    keys = key_rows(t, delta)
+    errors = []
+    with gb.Model() as m:
+        _prepare_model(m, solver_name, seed=seed, gurobi_mem_limit_gb=gurobi_mem_limit_gb,
+                       gurobi_dual_simplex=gurobi_dual_simplex)
+        m.Params.LazyConstraints = 1
+        m.Params.MIPGapAbs = 0
+        x = [m.addVar(vtype=GRB.BINARY, obj=float(w)) for w in t.tuple_weights]
+        _finalize_model_build(m, solver_name)
 
-    n_rows = t.df.shape[0]
-    x = [m.addVar(vtype=GRB.CONTINUOUS, lb=0.0, ub=1.0, name=f"r_{i}") for i in range(n_rows)]
+        def separate(model, where):
+            if where != GRB.Callback.MIPSOL:
+                return
+            try:
+                retained = [i for i, v in enumerate(model.cbGetSolution(x)) if v < 0.5]
+                for i, j in violated_edges(keys, retained):
+                    model.cbLazy(x[i] + x[j] >= 1)
+            except Exception as exc:
+                errors.append(exc)
+                model.terminate()
 
-    added = {}
-    for fd in delta.fds:
-        lhs_grouped = t.df.groupby(fd.lhs.cols)
-        for _, lhs_idxs in lhs_grouped.groups.items():
-            rhs_grouped = t.df.loc[lhs_idxs].groupby(fd.rhs.col)
-            all_idxs = []
-            for _, rhs_idxs in rhs_grouped.groups.items():
-                all_idxs.append(rhs_idxs.tolist())
-            for i in range(len(all_idxs)):
-                for j in range(i + 1, len(all_idxs)):
-                    for ii in all_idxs[i]:
-                        for jj in all_idxs[j]:
-                            if (ii, jj) not in added:
-                                m.addConstr(x[ii] + x[jj] >= 1)
-                                added[(ii, jj)] = 1
-
-    m.setObjective(gb.quicksum(x), GRB.MINIMIZE)
-    print("Start LP Relaxation (Edge Baseline)")
-    _finalize_model_build(m, solver_name)
-    _optimize_and_require(m, solver_name, memory_log_interval_sec)
-
-    x_vals = [v.X for v in x]
-    df_out = t.df.copy()
-    df_out["lp_x_val"] = x_vals
-
-    t_out = Table(representative_column=t.representative_column, df=df_out, labels=t.labels)
-    t_out.z_lp = m.ObjVal
-    return t_out
+        optimize_with_diagnostics(m, solver_name, memory_log_interval_sec, callback=separate)
+        if errors:
+            raise RuntimeError("Lazy constraint separation failed") from errors[0]
+        require_optimal(m, solver_name)
+        return t.get_subtable_by_positions([i for i, var in enumerate(x) if var.X < 0.5])
 
 
-# globalilp_equiv_class_rc
-# input: a Table t, a FDSet delta, a RC Constraint rc, seed
-# output: a mapping ColorDistribution -> (Sub-)Table (without conflicts & satisfying RC)
-def exact_by_grb_ilp_equiv_class_rc(
-    t,
-    delta,
-    rc,
-    seed=None,
-    gurobi_mem_limit_gb=None,
-    memory_log_interval_sec=DEFAULT_MEMORY_LOG_INTERVAL_SEC,
-    gurobi_dual_simplex=False,
-):
-    map_res = {t.get_empty_table().color_distribution: t.get_empty_table()}
-
-    solver_name = "ec_ilp_rc"
-    m = _prepare_model(
-        gb.Model(),
-        solver_name,
-        seed=seed,
-        gurobi_mem_limit_gb=gurobi_mem_limit_gb,
-        log_to_console=1,
-        gurobi_dual_simplex=gurobi_dual_simplex,
-        model_family="mip",
-    )
-    log_memory_snapshot("model_created", solver_name, model=m)
-
-    n_rows = t.df.shape[0]
-    x = m.addVars(n_rows, vtype=GRB.BINARY, name="r")
-
-    df_work = t.df.copy()
-    df_work["_pos_idx"] = range(n_rows)
-
-    for fd_idx, fd in enumerate(delta.fds):
-        lhs_grouped = df_work.groupby(fd.lhs.cols, dropna=False)
-        for lhs_idx, (_, group_lhs) in enumerate(lhs_grouped):
-            if group_lhs[fd.rhs.col].nunique(dropna=False) <= 1:
-                continue
-
-            rhs_grouped = group_lhs.groupby(fd.rhs.col, dropna=False)
-            group_count = len(rhs_grouped)
-            y = m.addVars(group_count, vtype=GRB.BINARY, name=f"y_{fd_idx}_{lhs_idx}")
-            m.addConstr(y.sum() >= group_count - 1)
-
-            for k, (_, group_rhs) in enumerate(rhs_grouped):
-                pos_idxs = group_rhs["_pos_idx"].values
-                m.addConstrs((y[k] <= x[pos] for pos in pos_idxs), name="bind")
-
-    total_kept = n_rows - x.sum()
-    for color in range(t.color_distribution.c):
-        color_pos_idxs = df_work[df_work[t.representative_column] == color]["_pos_idx"].values
-        color_count = len(color_pos_idxs)
-        color_x_sum = gb.quicksum(x[idx] for idx in color_pos_idxs)
-        color_kept = color_count - color_x_sum
-        rc_val = rc.constraint[t.labels[color]]
-        m.addConstr(color_kept >= rc_val * total_kept, name=f"rc_{color}")
-
-    m.setObjective(x.sum(), GRB.MINIMIZE)
-
-    print("Start Optimization (Equivalence Class Encoding with RC Fairness)")
-    _finalize_model_build(m, solver_name)
-    _optimize_and_require(m, solver_name, memory_log_interval_sec)
-
-    idxs = [i for i in range(n_rows) if x[i].X < 0.5]
-    t0 = Table(t.representative_column, t.df.iloc[idxs], t.labels)
-    map_res[t0.color_distribution] = t0
-    return map_res
-
-
-# ilp-baseline with Yannakakis' Q^{oc}(G) Extended Formulation
-# input: a Table t, a FDSet delta
-# output: (Sub-)Table (without conflicts)
-def exact_by_grb_ilp_with_yannakakis_ef(
-    t,
-    delta,
-    seed=None,
-    gurobi_mem_limit_gb=None,
-    memory_log_interval_sec=DEFAULT_MEMORY_LOG_INTERVAL_SEC,
-    gurobi_dual_simplex=False,
-):
-    solver_name = "yannakakis_ilp"
-    m = _prepare_model(
-        gb.Model(),
-        solver_name,
-        seed=seed,
-        gurobi_mem_limit_gb=gurobi_mem_limit_gb,
-        log_to_console=1,
-        gurobi_dual_simplex=gurobi_dual_simplex,
-        model_family="mip",
-    )
-    log_memory_snapshot("model_created", solver_name, model=m)
-    m.Params.Cuts = 0
-    m.Params.Heuristics = 0.0
-    m.Params.Presolve = 0
-    m.Params.TimeLimit = DEFAULT_TIME_LIMIT_SEC
-
-    x = [m.addVar(vtype=GRB.BINARY, name=f"r{i}") for i in range(t.df.shape[0])]
-
-    edges = set()
-    for fd in delta.fds:
-        lhs_grouped = t.df.groupby(fd.lhs.cols)
-        for _, lhs_idxs in lhs_grouped.groups.items():
-            rhs_grouped = t.df.loc[lhs_idxs].groupby(fd.rhs.col)
-            all_idxs = [rhs_idxs.tolist() for _, rhs_idxs in rhs_grouped.groups.items()]
-            for i in range(len(all_idxs)):
-                for j in range(i + 1, len(all_idxs)):
-                    for ii in all_idxs[i]:
-                        for jj in all_idxs[j]:
-                            u, v = min(ii, jj), max(ii, jj)
-                            edges.add((u, v))
-
-    active_nodes = set()
-    for u, v in edges:
-        active_nodes.add(u)
-        active_nodes.add(v)
-        m.addConstr(x[u] + x[v] >= 1, name=f"edge_{u}_{v}")
-
-    o = {}
-    e = {}
-    for i in active_nodes:
-        for j in active_nodes:
-            o[i, j] = m.addVar(lb=0.0, vtype=GRB.CONTINUOUS, name=f"o_{i}_{j}")
-            e[i, j] = m.addVar(lb=0.0, vtype=GRB.CONTINUOUS, name=f"e_{i}_{j}")
-
-    for i in active_nodes:
-        m.addConstr(o[i, i] >= 1.0, name=f"odd_cycle_base_{i}")
-
-    directed_edges = list(edges) + [(v, u) for (u, v) in edges]
-    for i, k in directed_edges:
-        m.addConstr(o[i, k] <= x[i] + x[k] - 1, name=f"o_bound_{i}_{k}")
-        for j in active_nodes:
-            m.addConstr(o[i, j] <= o[i, k] + e[k, j], name=f"walk_o_{i}_{k}_{j}")
-            m.addConstr(e[i, j] <= o[i, k] + o[k, j], name=f"walk_e_{i}_{k}_{j}")
-
-    m.setObjective(gb.quicksum(x[i] for i in range(len(x))), GRB.MINIMIZE)
-
-    print("Start Optimization with Yannakakis EF")
-    _finalize_model_build(m, solver_name)
-    _optimize_and_require(m, solver_name, memory_log_interval_sec)
-
-    idxs = [i for i, var in enumerate(m.getVars()[:len(x)]) if var.X < 0.5]
-    return Table(t.representative_column, t.df.iloc[idxs], t.labels)
-
-
-# ilp-baseline
-# input: a Table t, a FDSet delta
-# output: (Sub-)Table (without conflicts)
-def exact_by_grb_ilp_wo_rc(
+def exact_pairwise_ilp(
     t,
     delta,
     seed=None,
@@ -419,14 +185,17 @@ def exact_by_grb_ilp_wo_rc(
         model_family="mip",
     )
     log_memory_snapshot("model_created", solver_name, model=m)
-    m.Params.TimeLimit = DEFAULT_TIME_LIMIT_SEC
+    if np.isfinite(DEFAULT_TIME_LIMIT_SEC):
+        m.Params.TimeLimit = DEFAULT_TIME_LIMIT_SEC
 
     x = [m.addVar(vtype=GRB.BINARY, name=f"r{i}") for i in range(t.df.shape[0])]
 
-    added = {}
-    for fd in delta.fds:
-        lhs_grouped = t.df.groupby(fd.lhs.cols)
-        for _, lhs_idxs in lhs_grouped.groups.items():
+    added = set()
+    build_started = last_progress = time.monotonic()
+    for fd_number, fd in enumerate(delta.fds, 1):
+        print(f'PAIRWISE_BUILD fd={fd_number}/{len(delta.fds)} unique_edges={len(added)} phase=fd_start', flush=True)
+        lhs_groups = t.df.groupby(fd.lhs.cols).groups if fd.lhs.cols else {(): t.df.index}
+        for lhs_idxs in lhs_groups.values():
             rhs_grouped = t.df.loc[lhs_idxs].groupby(fd.rhs.col)
             all_idxs = []
             for _, rhs_idxs in rhs_grouped.groups.items():
@@ -435,16 +204,23 @@ def exact_by_grb_ilp_wo_rc(
                 for j in range(i + 1, len(all_idxs)):
                     for ii in all_idxs[i]:
                         for jj in all_idxs[j]:
-                            if (ii, jj) not in added:
+                            edge = (ii, jj) if ii < jj else (jj, ii)
+                            if edge not in added:
                                 m.addConstr(x[ii] + x[jj] >= 1)
-                                added[(ii, jj)] = 1
+                                added.add(edge)
+                                if len(added) % 100000 == 0 and time.monotonic() - last_progress >= 10:
+                                    last_progress = time.monotonic()
+                                    print(f'PAIRWISE_BUILD fd={fd_number} unique_edges={len(added)} elapsed_seconds={last_progress-build_started:.3f}', flush=True)
+        print(f'PAIRWISE_BUILD fd={fd_number} unique_edges={len(added)} phase=fd_done', flush=True)
+    print(f'PAIRWISE_BUILD phase=complete unique_edges={len(added)} elapsed_seconds={time.monotonic()-build_started:.3f}', flush=True)
+    del added
 
     m.setObjective(
         gb.quicksum(float(t.tuple_weights[i]) * x[i] for i in range(len(x))),
         GRB.MINIMIZE,
     )
 
-    print("Start Optimization")
+    print("Start Optimization", flush=True)
     _finalize_model_build(m, solver_name)
     _optimize_and_require(m, solver_name, memory_log_interval_sec)
 
@@ -452,7 +228,7 @@ def exact_by_grb_ilp_wo_rc(
     return t.get_subtable_by_positions(idxs)
 
 
-def exact_by_grb_ilp_wo_rc_aggregated(
+def exact_pairwise_ilp_aggregated(
     t,
     delta,
     seed=None,
@@ -461,7 +237,7 @@ def exact_by_grb_ilp_wo_rc_aggregated(
     gurobi_dual_simplex=False,
 ):
     agg_t, original_positions, agg_id_col = aggregate_table_by_fd_projection(t, delta)
-    agg_repair = exact_by_grb_ilp_wo_rc(
+    agg_repair = exact_pairwise_ilp(
         agg_t,
         delta,
         seed=seed,
@@ -488,200 +264,6 @@ def exact_by_grb_ilp_wo_rc_aggregated(
     return repair
 
 
-# ilp-baseline
-# input: a Table t, a FDSet delta
-# output: (Sub-)Table (without conflicts)
-def exact_by_grb_ilp_wo_rc_opt(
-    t,
-    delta,
-    seed=None,
-    gurobi_mem_limit_gb=None,
-    memory_log_interval_sec=DEFAULT_MEMORY_LOG_INTERVAL_SEC,
-    gurobi_dual_simplex=False,
-):
-    solver_name = "pairwise_ilp_no_opt"
-    m = _prepare_model(
-        gb.Model(),
-        solver_name,
-        seed=seed,
-        gurobi_mem_limit_gb=gurobi_mem_limit_gb,
-        log_to_console=1,
-        gurobi_dual_simplex=gurobi_dual_simplex,
-        model_family="mip",
-    )
-    log_memory_snapshot("model_created", solver_name, model=m)
-    m.Params.Cuts = 0
-    m.Params.Heuristics = 0.0
-    m.Params.Presolve = 0
-    m.Params.TimeLimit = DEFAULT_TIME_LIMIT_SEC
-
-    x = [m.addVar(vtype=GRB.BINARY, name=f"r{i}") for i in range(t.df.shape[0])]
-
-    added = {}
-    for fd in delta.fds:
-        lhs_grouped = t.df.groupby(fd.lhs.cols)
-        for _, lhs_idxs in lhs_grouped.groups.items():
-            rhs_grouped = t.df.loc[lhs_idxs].groupby(fd.rhs.col)
-            all_idxs = []
-            for _, rhs_idxs in rhs_grouped.groups.items():
-                all_idxs.append(rhs_idxs.tolist())
-            for i in range(len(all_idxs)):
-                for j in range(i + 1, len(all_idxs)):
-                    for ii in all_idxs[i]:
-                        for jj in all_idxs[j]:
-                            if (ii, jj) not in added:
-                                m.addConstr(x[ii] + x[jj] >= 1)
-                                added[(ii, jj)] = 1
-
-    m.setObjective(gb.quicksum(x[i] for i in range(len(x))), GRB.MINIMIZE)
-
-    print("Start Optimization")
-    _finalize_model_build(m, solver_name)
-    _optimize_and_require(m, solver_name, memory_log_interval_sec)
-
-    idxs = [i for i, var in enumerate(m.getVars()) if var.X < 0.5]
-    return Table(t.representative_column, t.df.iloc[idxs], t.labels)
-
-
-# 局部多面体强化模型 (Clique-Enhanced ILP)
-# input: a Table t, a FDSet delta
-# output: (Sub-)Table (without conflicts)
-def exact_by_grb_ilp_clique_enhanced(
-    t,
-    delta,
-    seed=None,
-    gurobi_mem_limit_gb=None,
-    memory_log_interval_sec=DEFAULT_MEMORY_LOG_INTERVAL_SEC,
-    gurobi_dual_simplex=False,
-):
-    solver_name = "clique_enhanced_ilp"
-    m = _prepare_model(
-        gb.Model("Clique_Enhanced_Subset_Repair"),
-        solver_name,
-        seed=seed,
-        gurobi_mem_limit_gb=gurobi_mem_limit_gb,
-        log_to_console=1,
-        gurobi_dual_simplex=gurobi_dual_simplex,
-        model_family="mip",
-    )
-    log_memory_snapshot("model_created", solver_name, model=m)
-    m.Params.Cuts = 0
-    m.Params.Heuristics = 0.0
-    m.Params.Presolve = 0
-    m.Params.TimeLimit = DEFAULT_TIME_LIMIT_SEC
-
-    x = [m.addVar(vtype=GRB.BINARY, name=f"r{i}") for i in range(t.df.shape[0])]
-
-    edges = set()
-    for fd in delta.fds:
-        lhs_grouped = t.df.groupby(fd.lhs.cols)
-        for _, lhs_idxs in lhs_grouped.groups.items():
-            rhs_grouped = t.df.loc[lhs_idxs].groupby(fd.rhs.col)
-            all_idxs = []
-            for _, rhs_idxs in rhs_grouped.groups.items():
-                all_idxs.append(rhs_idxs.tolist())
-            for i in range(len(all_idxs)):
-                for j in range(i + 1, len(all_idxs)):
-                    for ii in all_idxs[i]:
-                        for jj in all_idxs[j]:
-                            u, v = min(ii, jj), max(ii, jj)
-                            edges.add((u, v))
-
-    for u, v in edges:
-        m.addConstr(x[u] + x[v] >= 1, name=f"edge_{u}_{v}")
-
-    graph = nx.Graph()
-    graph.add_nodes_from(range(t.df.shape[0]))
-    graph.add_edges_from(edges)
-
-    cliques = list(nx.find_cliques(graph))
-    clique_count = 0
-    for clique in cliques:
-        if len(clique) >= 3:
-            m.addConstr(
-                gb.quicksum(x[i] for i in clique) >= len(clique) - 1,
-                name=f"clique_{clique_count}",
-            )
-            clique_count += 1
-
-    m.setObjective(gb.quicksum(x[i] for i in range(len(x))), GRB.MINIMIZE)
-
-    print("\nStart Optimization (Clique-Enhanced)")
-    _finalize_model_build(
-        m,
-        solver_name,
-        extra_fields={
-            "base_edge_constraints": len(edges),
-            "maximal_clique_constraints": clique_count,
-        },
-    )
-    _optimize_and_require(m, solver_name, memory_log_interval_sec)
-
-    idxs = [i for i, var in enumerate(m.getVars()) if var.X < 0.5]
-    return Table(t.representative_column, t.df.iloc[idxs], t.labels)
-
-
-def relax_lp_equiv_class(
-    t,
-    delta,
-    seed=None,
-    gurobi_mem_limit_gb=None,
-    memory_log_interval_sec=DEFAULT_MEMORY_LOG_INTERVAL_SEC,
-    gurobi_dual_simplex=False,
-):
-    solver_name = "lp_equiv_class"
-    m = _prepare_model(
-        gb.Model(),
-        solver_name,
-        seed=seed,
-        gurobi_mem_limit_gb=gurobi_mem_limit_gb,
-        log_to_console=0,
-        gurobi_dual_simplex=gurobi_dual_simplex,
-        model_family="lp",
-    )
-    log_memory_snapshot("model_created", solver_name, model=m)
-    m.setParam("Presolve", 0)
-
-    n_rows = t.df.shape[0]
-    x = [m.addVar(vtype=GRB.CONTINUOUS, lb=0.0, ub=1.0, name=f"r_{i}") for i in range(n_rows)]
-
-    df_work = t.df.copy()
-    df_work["_pos_idx"] = range(n_rows)
-    y_var_counter = 0
-
-    for fd in delta.fds:
-        lhs_grouped = df_work.groupby(fd.lhs.cols, dropna=False)
-        for _, group_lhs in lhs_grouped:
-            rhs_grouped = group_lhs.groupby(fd.rhs.col, dropna=False)
-            if len(rhs_grouped) <= 1:
-                continue
-
-            y_vars = []
-            for _, group_rhs in rhs_grouped:
-                y = m.addVar(vtype=GRB.CONTINUOUS, lb=0.0, ub=1.0, name=f"y_{y_var_counter}")
-                y_var_counter += 1
-                y_vars.append(y)
-
-                pos_idxs = group_rhs["_pos_idx"].tolist()
-                for pos in pos_idxs:
-                    m.addConstr(y <= x[pos])
-
-            m.addConstr(gb.quicksum(y_vars) >= len(y_vars) - 1)
-
-    m.setObjective(gb.quicksum(x), GRB.MINIMIZE)
-    print("Start LP Relaxation (Equivalence Class Encoding)")
-    _finalize_model_build(m, solver_name)
-    _optimize_and_require(m, solver_name, memory_log_interval_sec)
-
-    x_vals = [v.X for v in x]
-    df_out = t.df.copy()
-    df_out["lp_x_val"] = x_vals
-
-    t_out = Table(representative_column=t.representative_column, df=df_out, labels=t.labels)
-    t_out.z_lp = m.ObjVal
-    return t_out
-
-
 def exact_by_grb_ilp_equiv_class(
     t,
     delta,
@@ -689,7 +271,11 @@ def exact_by_grb_ilp_equiv_class(
     gurobi_mem_limit_gb=None,
     memory_log_interval_sec=DEFAULT_MEMORY_LOG_INTERVAL_SEC,
     gurobi_dual_simplex=False,
+    grouping_backend=None,
+    grouping_metrics=None,
+    merge_rhs=False,
 ):
+    build_started = time.perf_counter()
     solver_name = "weighted_ec_ilp"
     m = _prepare_model(
         gb.Model(),
@@ -706,21 +292,36 @@ def exact_by_grb_ilp_equiv_class(
     x = m.addVars(n_rows, vtype=GRB.BINARY, name="r")
 
     df_work = t.df.copy()
-    df_work["_pos_idx"] = range(n_rows)
+    position_column = "_pos_idx"
+    while position_column in df_work.columns:
+        position_column = "_" + position_column
+    df_work[position_column] = range(n_rows)
+    if grouping_backend is not None:
+        from fd_grouping import fd_groups
+        if grouping_metrics is None:
+            grouping_metrics = {}
+        grouping_metrics.update(grouping_seconds=0.0, canonicalization_seconds=0.0)
 
-    for fd_idx, fd in enumerate(delta.fds):
-        lhs_grouped = df_work.groupby(fd.lhs.cols, dropna=False)
-        for lhs_idx, (_, group_lhs) in enumerate(lhs_grouped):
-            if group_lhs[fd.rhs.col].nunique(dropna=False) <= 1:
+    keys = list(delta.grouping_keys(merge_rhs=merge_rhs))
+    if merge_rhs:
+        print(f"EC_FD_UNION scalar={delta.n} grouped={len(keys)} keys={keys}", flush=True)
+    for fd_idx, (lhs, rhs) in enumerate(keys):
+        if grouping_backend is None:
+            blocks = (block for _, block in df_work.groupby(list(lhs), dropna=False)) if lhs else (df_work,)
+            # Group by the full RHS tuple, without string concatenation or hash collisions.
+            by = rhs[0] if len(rhs) == 1 else list(rhs)
+            grouped_positions = ([g[position_column].values for _, g in block.groupby(by, dropna=False)]
+                                 for block in blocks)
+        else:
+            grouped_positions = fd_groups(df_work, lhs, rhs, grouping_backend, grouping_metrics)
+        for lhs_idx, rhs_positions in enumerate(grouped_positions):
+            group_count = len(rhs_positions)
+            if group_count <= 1:
                 continue
-
-            rhs_grouped = group_lhs.groupby(fd.rhs.col, dropna=False)
-            group_count = len(rhs_grouped)
             y = m.addVars(group_count, vtype=GRB.BINARY, name=f"y_{fd_idx}_{lhs_idx}")
             m.addConstr(y.sum() >= group_count - 1)
 
-            for k, (_, group_rhs) in enumerate(rhs_grouped):
-                pos_idxs = group_rhs["_pos_idx"].values
+            for k, pos_idxs in enumerate(rhs_positions):
                 m.addConstrs((y[k] <= x[pos] for pos in pos_idxs), name="bind")
 
     m.setObjective(
@@ -731,19 +332,25 @@ def exact_by_grb_ilp_equiv_class(
     m.Params.Presolve = 0
     print("Start Optimization (Equivalence Class Encoding)")
     _finalize_model_build(m, solver_name)
-    phase_ts = __import__('time').time()
+    if grouping_backend is not None:
+        grouping_metrics.update(model_fingerprint=int(m.Fingerprint),variables=m.NumVars,
+                                constraints=m.NumConstrs,nnz=m.NumNZs,
+                                build_including_grouping_seconds=time.perf_counter()-build_started)
+    phase_ts = time.time()
     _optimize_and_require(m, solver_name, memory_log_interval_sec)
-    print(f"PHASE_TIMING solver={solver_name} phase=optimize_call_return elapsed_sec={__import__('time').time() - phase_ts:.6f}", flush=True)
+    if grouping_backend is not None:
+        grouping_metrics.update(solve_seconds=m.Runtime,objective=m.ObjVal,nodes=m.NodeCount)
+    print(f"PHASE_TIMING solver={solver_name} phase=optimize_call_return elapsed_sec={time.time() - phase_ts:.6f}", flush=True)
 
-    phase_ts = __import__('time').time()
+    phase_ts = time.time()
     x_vals = m.getAttr("X", x)
-    print(f"PHASE_TIMING solver={solver_name} phase=get_solution_attr elapsed_sec={__import__('time').time() - phase_ts:.6f}", flush=True)
-    phase_ts = __import__('time').time()
+    print(f"PHASE_TIMING solver={solver_name} phase=get_solution_attr elapsed_sec={time.time() - phase_ts:.6f}", flush=True)
+    phase_ts = time.time()
     idxs = [i for i in range(n_rows) if x_vals[i] < 0.5]
-    print(f"PHASE_TIMING solver={solver_name} phase=build_retained_index_list elapsed_sec={__import__('time').time() - phase_ts:.6f} retained={len(idxs)}", flush=True)
-    phase_ts = __import__('time').time()
+    print(f"PHASE_TIMING solver={solver_name} phase=build_retained_index_list elapsed_sec={time.time() - phase_ts:.6f} retained={len(idxs)}", flush=True)
+    phase_ts = time.time()
     repair = t.get_subtable_by_positions(idxs)
-    print(f"PHASE_TIMING solver={solver_name} phase=get_subtable_by_positions elapsed_sec={__import__('time').time() - phase_ts:.6f}", flush=True)
+    print(f"PHASE_TIMING solver={solver_name} phase=get_subtable_by_positions elapsed_sec={time.time() - phase_ts:.6f}", flush=True)
     return repair
 
 
@@ -754,6 +361,7 @@ def exact_by_grb_ilp_equiv_class_aggregated(
     gurobi_mem_limit_gb=None,
     memory_log_interval_sec=DEFAULT_MEMORY_LOG_INTERVAL_SEC,
     gurobi_dual_simplex=False,
+    merge_rhs=False,
 ):
     agg_t, original_positions, agg_id_col = aggregate_table_by_fd_projection(t, delta)
     agg_repair = exact_by_grb_ilp_equiv_class(
@@ -763,6 +371,7 @@ def exact_by_grb_ilp_equiv_class_aggregated(
         gurobi_mem_limit_gb=gurobi_mem_limit_gb,
         memory_log_interval_sec=memory_log_interval_sec,
         gurobi_dual_simplex=gurobi_dual_simplex,
+        merge_rhs=merge_rhs,
     )
     retained_agg_ids = agg_repair.df[agg_id_col].astype(int).to_numpy()
     if len(retained_agg_ids) == 0:
@@ -781,58 +390,3 @@ def exact_by_grb_ilp_equiv_class_aggregated(
         flush=True,
     )
     return repair
-
-
-def partition_and_solve_ilp(
-    t,
-    delta,
-    seed=None,
-    gurobi_mem_limit_gb=None,
-    memory_log_interval_sec=DEFAULT_MEMORY_LOG_INTERVAL_SEC,
-    gurobi_dual_simplex=False,
-):
-    primary_fd = delta.fds[0]
-    partition_cols = primary_fd.lhs.cols
-
-    grouped = t.df.groupby(partition_cols)
-    repaired_dfs = []
-
-    for _, group_idxs in grouped.groups.items():
-        sub_df = t.df.loc[group_idxs].copy()
-        if len(sub_df) <= 1:
-            repaired_dfs.append(sub_df)
-            continue
-
-        sub_df = sub_df.reset_index(drop=True)
-        sub_t = Table(t.representative_column, sub_df, t.labels)
-        sub_t_repaired = exact_by_grb_ilp_equiv_class(
-            sub_t,
-            delta,
-            seed=seed,
-            gurobi_mem_limit_gb=gurobi_mem_limit_gb,
-            memory_log_interval_sec=memory_log_interval_sec,
-            gurobi_dual_simplex=gurobi_dual_simplex,
-        )
-        repaired_dfs.append(sub_t_repaired.df)
-
-    merged_df = pd.concat(repaired_dfs).reset_index(drop=True)
-
-    final_df = merged_df.copy()
-    for fd in delta.fds:
-        lhs_grouped = final_df.groupby(fd.lhs.cols)
-        valid_indices = []
-
-        for _, lhs_idxs in lhs_grouped.groups.items():
-            group_df = final_df.loc[lhs_idxs]
-            rhs_counts = group_df[fd.rhs.col].value_counts()
-
-            if len(rhs_counts) > 1:
-                majority_rhs = rhs_counts.idxmax()
-                keep_idxs = group_df[group_df[fd.rhs.col] == majority_rhs].index
-                valid_indices.extend(keep_idxs)
-            else:
-                valid_indices.extend(group_df.index)
-
-        final_df = final_df.loc[valid_indices].reset_index(drop=True)
-
-    return Table(t.representative_column, final_df, t.labels)

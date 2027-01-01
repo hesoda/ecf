@@ -166,7 +166,6 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--relation", required=True)
     parser.add_argument("--fdset", required=True)
-    parser.add_argument("--rc", required=True)
     parser.add_argument(
         "--schemes",
         default="unit,uniform,zipf_1p5,ec_independent,ec_positive,ec_negative",
@@ -183,7 +182,7 @@ def main():
     parser.add_argument("--output", required=True)
     args = parser.parse_args()
 
-    base, delta, _ = load_data(args.relation, args.fdset, args.rc)
+    base, delta = load_data(args.relation, args.fdset)
     rows = []
     for scheme in args.schemes.split(","):
         for weight_seed in args.weight_seeds:

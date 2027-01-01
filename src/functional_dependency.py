@@ -164,7 +164,7 @@ class FDSet:
     def find_most_frequent_col(self):
         col_to_freq = {}
         for fd in self.fds:
-            for col in set(fd.lhs.cols):
+            for col in dict.fromkeys(fd.lhs.cols):
                 if col not in col_to_freq:
                     col_to_freq[col] = 0
                 col_to_freq[col] += 1
@@ -201,6 +201,23 @@ class FDSet:
             _fds.append(FD(LHS(lhs_cols), RHS(rhs_col)))
         return FDSet(_fds)
 
+    def grouping_keys(self, *, merge_rhs=False):
+        """Yield (LHS columns, RHS columns) for EC indexing.
+
+        Keep scalar FDs for closure, projection and validation. FD union is
+        opt-in and matches determinants as sets, preserving first-seen order.
+        """
+        groups = {}
+        for fd in self.fds:
+            lhs = tuple(fd.lhs.cols)
+            if not merge_rhs:
+                yield lhs, (fd.rhs.col,)
+                continue
+            _, rhs = groups.setdefault(frozenset(lhs), (lhs, {}))
+            rhs[fd.rhs.col] = None
+        for lhs, rhs in groups.values():
+            yield lhs, tuple(rhs)
+
     def get_all_cols(self):
         cols = []
         for fd in self.fds:
@@ -230,12 +247,13 @@ def parse(fd_in_str, table):
     assert "->" in fd_in_str
     lhs_in_str = fd_in_str.split("->")[0].strip()
     rhs_in_str = fd_in_str.split("->")[1].strip()
-    l_rhs = rhs_in_str.split(",")
+    l_rhs = [col.strip() for col in rhs_in_str.split(",")]
+    lhs_cols = [col.strip() for col in lhs_in_str.split(",")] if lhs_in_str else []
 
     fds = []
     for i in range(len(l_rhs)):
         rhs = l_rhs[i]
-        fds.append(FD(LHS(lhs_in_str.split(",")), RHS(rhs)))
+        fds.append(FD(LHS(lhs_cols), RHS(rhs)))
         assert fds[-1].check_names(table)
     return fds
 
